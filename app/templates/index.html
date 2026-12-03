@@ -861,17 +861,10 @@
         addTask() {
           newTask = { ...this.newTask }
           newTask.taskname = this.taskNameFilter;
-          if (this.formData.tasklist.length > 0) {
-            lastTask = this.formData.tasklist[this.formData.tasklist.length - 1];
-            if (this.taskDirSelected) {
-              newTask.savepath = this.taskDirSelected + '/TASKNAME';
-            } else {
-              if (newTask.taskname) {
-                newTask.savepath = lastTask.savepath.replace(lastTask.taskname, newTask.taskname);
-              } else {
-                newTask.savepath = lastTask.taskname ? lastTask.savepath.replace(lastTask.taskname, 'TASKNAME') : lastTask.savepath;
-              }
-            }
+          // 默认路径统一用 default_savepath（如 /来自：分享/TASKNAME），
+          // 不再从上一条任务复制 —— 否则别的任务带 /S01 之类的子目录会被带到新任务上
+          if (this.taskDirSelected) {
+            newTask.savepath = this.taskDirSelected + '/TASKNAME';
           }
           this.formData.tasklist.push(newTask);
           // 滚到最下
