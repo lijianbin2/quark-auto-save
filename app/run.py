@@ -16,8 +16,6 @@ from flask import (
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from sdk.cloudsaver import CloudSaver
-from sdk.pansou import PanSou
 from datetime import timedelta
 import subprocess
 import tempfile
@@ -354,7 +352,6 @@ def get_data():
         return jsonify({"success": False, "message": "未登录"})
     data = Config.read_json(CONFIG_PATH)
     del data["webui"]
-    data["api_token"] = get_login_token()
     data["task_plugins_config_default"] = task_plugins_config_default
     data["auth_mode"] = get_auth_mode()
     data["open_auth"] = open_auth_status()
@@ -645,7 +642,6 @@ def run_script_now():
     )
 
 
-@app.route("/task_suggestions")
 def get_task_suggestions():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
@@ -907,7 +903,6 @@ def rename_file():
 
 
 # 添加任务接口
-@app.route("/api/add_task", methods=["POST"])
 def add_task():
     global config_data
     # 验证token
