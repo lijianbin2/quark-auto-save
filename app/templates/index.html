@@ -157,7 +157,7 @@
               🕒 上次运行：{{ lastRun.at }}（耗时 {{ lastRun.duration }} 秒，转存 {{ lastRun.saved }} 项）
             </p>
 
-            <div class="row title" title="通知推送，支持多个渠道，见Wiki">
+            <div class="row title" title="通知推送：默认用 PushPlus（微信），其它渠道收在「高级」里">
               <div class="col-8">
                 <h2 style="display: inline-block;"><i class="bi bi-bell"></i> 通知</h2>
                 <span class="badge badge-pill badge-light">
@@ -166,22 +166,44 @@
               </div>
               <div class="col-4 text-right">
                 <button type="button" class="btn btn-success" title="通知推送测试" @click="testPush()"><i class="bi bi-lightning"></i></button>
-                <button type="button" class="btn btn-outline-info" title="快速添加 PushPlus（微信推送）" @click="addPushPlus()">PushPlus</button>
-                <button type="button" class="btn btn-outline-primary" @click="addPush()">+</button>
               </div>
             </div>
-            <div v-for="(value, key) in formData.push_config" :key="key" class="input-group mb-2">
+            <div class="input-group mb-2">
               <div class="input-group-prepend">
-                <span class="input-group-text">{{ key }}</span>
+                <span class="input-group-text">PushPlus Token</span>
               </div>
-              <div class="input-group-prepend" v-if="(key == 'DEER_KEY' || key == 'PUSH_KEY')">
-                <a type="button" class="btn btn-warning" target="_blank" href="https://sct.ftqq.com/r/13249" title="Server酱推荐计划"><i class="bi bi-award"></i></a>
-              </div>
-              <input type="text" v-model="formData.push_config[key]" class="form-control">
+              <input type="text" class="form-control" v-model="pushPlusToken"
+                     placeholder="在 pushplus.plus 复制 token，填这里即可">
               <div class="input-group-append">
-                <button type="button" class="btn btn-outline-danger" @click="removePush(key)">-</button>
+                <a class="btn btn-outline-secondary" target="_blank" href="https://www.pushplus.plus/" title="打开 PushPlus">
+                  <i class="bi bi-box-arrow-up-right"></i>
+                </a>
               </div>
             </div>
+            <div class="form-check mb-2">
+              <input class="form-check-input" type="checkbox" id="push-advanced" v-model="showPushAdvanced">
+              <label class="form-check-label text-muted" for="push-advanced">高级：其它推送渠道 / 群组编码</label>
+            </div>
+            <template v-if="showPushAdvanced">
+              <div class="input-group mb-2">
+                <div class="input-group-prepend">
+                  <span class="input-group-text">PUSH_PLUS_USER</span>
+                </div>
+                <input type="text" class="form-control" v-model="pushPlusUser" placeholder="可选，PushPlus 群组 topic 编码">
+              </div>
+              <div v-for="(value, key) in otherPushConfig" :key="key" class="input-group mb-2">
+                <div class="input-group-prepend">
+                  <span class="input-group-text">{{ key }}</span>
+                </div>
+                <input type="text" v-model="formData.push_config[key]" class="form-control">
+                <div class="input-group-append">
+                  <button type="button" class="btn btn-outline-danger" @click="removePush(key)">-</button>
+                </div>
+              </div>
+              <div class="mb-2">
+                <button type="button" class="btn btn-sm btn-outline-primary" @click="addPush()">+ 添加其它渠道</button>
+              </div>
+            </template>
 
             <div class="row title" title="把配置备份到夸克网盘，重装/换机后可一键恢复">
               <div class="col-8">
@@ -755,6 +777,7 @@
         },
         run_log: "",
         authStatus: {},
+        showPushAdvanced: false,
         lastRun: {},
         cloudBackup: { dir: "_backup", files: [], last_backup: "" },
         taskDirs: [""],
@@ -800,6 +823,27 @@
           const index = srcsize ? Math.floor(Math.log(srcsize) / Math.log(1024)) : 0;
           const size = (srcsize / Math.pow(1024, index)).toFixed(1).replace(/\.?0+$/, "");
           return size + unitArr[index];
+        }
+      },
+      computed: {
+        // PushPlus 两个键做成独立输入框，避免和通用渠道列表混在一起
+        pushPlusToken: {
+          get() { return this.formData.push_config.PUSH_PLUS_TOKEN || ""; },
+          set(v) { this.$set(this.formData.push_config, "PUSH_PLUS_TOKEN", v); }
+        },
+        pushPlusUser: {
+          get() { return this.formData.push_config.PUSH_PLUS_USER || ""; },
+          set(v) { this.$set(this.formData.push_config, "PUSH_PLUS_USER", v); }
+        },
+        otherPushConfig() {
+          const skip = ["PUSH_PLUS_TOKEN", "PUSH_PLUS_USER"];
+          const out = {};
+          Object.keys(this.formData.push_config || {}).forEach(k => {
+            if (skip.includes(k)) return;
+            if (k.indexOf("此项可删") >= 0) return;   // 模板里的占位说明项
+            out[k] = this.formData.push_config[k];
+          });
+          return out;
         }
       },
       watch: {
