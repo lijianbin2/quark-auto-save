@@ -76,8 +76,8 @@
             el.innerHTML = html;
         }
 
-        async function loadStatus() {
-            const r = await fetch('/api/open_auth/status').then(x => x.json());
+        async function loadStatus(verify) {
+            const r = await fetch('/api/open_auth/status' + (verify ? '?verify=1' : '')).then(x => x.json());
             const d = (r && r.data) || {};
             $('actions').style.display = 'block';
             $('btn-mode').style.display = 'inline-block';
@@ -122,7 +122,7 @@
                 if (r.success && r.data.done) {
                     $('authbox').style.display = 'none';
                     pageCode = null;
-                    await loadStatus();
+                    await loadStatus(true);
                     return;
                 }
                 if (!r.success) {

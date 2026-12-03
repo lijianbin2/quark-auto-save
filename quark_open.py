@@ -37,6 +37,7 @@ ANON_UA = (
 ERR_TOKEN_INVALID = (11001, 31001)
 
 TIMEOUT = 30
+RETRY_TIMES = 3
 
 
 class OpenApiError(Exception):
@@ -71,11 +72,24 @@ class OpenApi:
         return "qas-" + uuid.uuid4().hex[:16]
 
     def save(self):
-        os.makedirs(os.path.dirname(os.path.abspath(self.auth_file)) or ".", exist_ok=True)
-        tmp = self.auth_file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.auth, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.auth_file)
+        path = os.path.abspath(self.auth_file)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        data = json.dumps(self.auth, ensure_ascii=False, indent=2)
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, path)
+            return
+        except OSError:
+            # 单文件绑定挂载（docker -v file:file）不支持 rename 覆盖，会报 EBUSY，
+            # 这时退回原地写入
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(data)
 
     @property
     def access_token(self):
@@ -100,7 +114,7 @@ class OpenApi:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _request(self, method, path, params=None, json_body=None,
-                 need_auth=True, _retry=True):
+                 need_auth=True, _retry=True, timeout=None):
         method = method.upper()
         tm = str(int(time.time() * 1000))
         query = {"req_id": str(uuid.uuid4())}
@@ -117,13 +131,23 @@ class OpenApi:
             "Accept": "application/json",
             "User-Agent": "quark-auto-save/openapi",
         }
-        try:
-            resp = self.session.request(
-                method, BASE_URL + path, params=query, json=json_body,
-                headers=headers, timeout=TIMEOUT,
-            )
-        except Exception as e:
-            raise OpenApiError(500, f"网络异常: {e}")
+        resp = None
+        last_err = None
+        for attempt in range(RETRY_TIMES):
+            try:
+                resp = self.session.request(
+                    method, BASE_URL + path, params=query, json=json_body,
+                    headers=headers, timeout=timeout or TIMEOUT,
+                )
+                break
+            except (requests.Timeout, requests.ConnectionError) as e:
+                # 服务器到夸克偶尔抖动（实测有 30s 读超时），退避重试
+                last_err = e
+                time.sleep(1 + attempt)
+            except Exception as e:
+                raise OpenApiError(500, f"网络异常: {e}")
+        if resp is None:
+            raise OpenApiError(500, f"网络异常: {last_err}")
         try:
             payload = resp.json()
         except Exception:
@@ -185,6 +209,14 @@ class OpenApi:
             "authorized_at": int(time.time()),
         })
         self.save()
+        # 顺手把昵称缓存进令牌文件，界面展示时无需每次都请求网络
+        try:
+            info = self.user_info()
+            self.auth["nickname"] = info.get("nickname", "")
+            self.auth["avatar_url"] = info.get("avatar_url", "")
+            self.save()
+        except OpenApiError:
+            pass
         return self.auth
 
     def refresh(self):
@@ -221,11 +253,23 @@ class OpenApi:
         self.save()
 
     # ------------------------------------------------------------------ 账号
-    def user_info(self):
-        return self._request("GET", "/open/v1/user/info")
+    def user_info(self, timeout=None):
+        return self._request("GET", "/open/v1/user/info", timeout=timeout)
 
-    def vip_info(self):
-        return self._request("GET", "/open/v1/user/get_vip_info")
+    def vip_info(self, timeout=None):
+        return self._request("GET", "/open/v1/user/get_vip_info", timeout=timeout)
+
+    def probe_user(self, timeout=12):
+        """轻量取账号信息：user/info 偶发很慢，失败退回 vip_info（同样带昵称）"""
+        last = None
+        for fn in (self.user_info, self.vip_info):
+            try:
+                data = fn(timeout)
+                if data.get("nickname"):
+                    return data
+            except OpenApiError as e:
+                last = e
+        raise last or OpenApiError(-1, "账号信息读取失败")
 
     # ------------------------------------------------------- 分享（客态接口）
     # 开放平台没有暴露分享详情接口，但分享的读取本身是免登录的，

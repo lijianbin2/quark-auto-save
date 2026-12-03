@@ -218,8 +218,8 @@ def get_data():
     return jsonify({"success": True, "data": data})
 
 
-def open_auth_status():
-    """官方授权状态"""
+def open_auth_status(verify=False):
+    """官方授权状态（默认读本地缓存，不阻塞管理页加载）"""
     try:
         cli = open_api_client()
         if not cli.is_authorized:
@@ -228,13 +228,22 @@ def open_auth_status():
             "authorized": True,
             "device_id": cli.device_id,
             "expires_in": cli.expires_in(),
+            "nickname": cli.auth.get("nickname", ""),
+            "user_id": cli.auth.get("user_id", ""),
         }
-        try:
-            info = cli.user_info()
-            status["nickname"] = info.get("nickname")
-            status["user_id"] = info.get("user_id")
-        except QuarkOpenError as e:
-            status["error"] = e.message
+        if verify:
+            try:
+                info = cli.probe_user()
+                nickname = info.get("nickname") or status["nickname"]
+                status["nickname"] = nickname
+                status["user_id"] = info.get("user_id") or status["user_id"]
+                status["verified"] = True
+                # 校验成功就把昵称缓存进令牌文件，后续打开页面不再请求网络
+                if nickname and nickname != cli.auth.get("nickname"):
+                    cli.auth["nickname"] = nickname
+                    cli.save()
+            except QuarkOpenError as e:
+                status["error"] = e.message
         return status
     except Exception as e:
         return {"authorized": False, "error": str(e)}
@@ -252,7 +261,8 @@ def open_auth_page():
 def api_open_auth_status():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
-    return jsonify({"success": True, "data": open_auth_status()})
+    verify = request.args.get("verify", "") in ("1", "true", "yes")
+    return jsonify({"success": True, "data": open_auth_status(verify=verify)})
 
 
 @app.route("/api/open_auth/begin", methods=["POST"])

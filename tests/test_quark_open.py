@@ -105,7 +105,7 @@ class TestErrors(unittest.TestCase):
         calls = []
 
         def fake_request(method, path, params=None, json_body=None,
-                         need_auth=True, _retry=True):
+                         need_auth=True, _retry=True, **kwargs):
             calls.append(path)
             if _retry:
                 raise OpenApiError(11001, "Access Token无效")
@@ -121,5 +121,56 @@ class TestErrors(unittest.TestCase):
         self.assertFalse(self.cli.refresh())
 
 
+class TestAuthExchange(unittest.TestCase):
+    def test_exchange_caches_nickname(self):
+        tmp = tempfile.mkdtemp()
+        cli = _client(tmp)
+
+        def fake_request(method, path, params=None, json_body=None,
+                         need_auth=True, _retry=True, **kwargs):
+            if path.endswith("agent_auth_code"):
+                return {"access_token": "a", "refresh_token": "r", "device_id": "d",
+                        "user_id": "u", "access_token_expires_at": 1,
+                        "refresh_token_expires_at": 2}
+            if path.endswith("/user/info"):
+                return {"nickname": "三三三", "user_id": "u"}
+            return {}
+
+        cli._request = fake_request
+        cli.exchange_auth_code("code")
+        self.assertEqual(cli.auth["nickname"], "三三三")
+        # 落盘后重新加载仍能拿到缓存昵称
+        self.assertEqual(OpenApi(cli.auth_file).auth.get("nickname"), "三三三")
+
+    def test_exchange_survives_userinfo_failure(self):
+        tmp = tempfile.mkdtemp()
+        cli = _client(tmp)
+
+        def fake_request(method, path, params=None, json_body=None,
+                         need_auth=True, _retry=True, **kwargs):
+            if path.endswith("agent_auth_code"):
+                return {"access_token": "a", "refresh_token": "r", "device_id": "d"}
+            raise OpenApiError(500, "网络异常")
+
+        cli._request = fake_request
+        cli.exchange_auth_code("code")
+        self.assertTrue(cli.is_authorized)
+        self.assertEqual(cli.auth.get("nickname"), None)
+
+
+class TestTokenPersistence(unittest.TestCase):
+    def test_save_falls_back_when_rename_blocked(self):
+        """docker 单文件挂载下 os.replace 会 EBUSY，必须退回原地写入。"""
+        tmp = tempfile.mkdtemp()
+        cli = _client(tmp)
+        cli.auth["nickname"] = "三三三"
+        with mock.patch("quark_open.os.replace", side_effect=OSError(16, "Resource busy")):
+            cli.save()
+        with open(cli.auth_file, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["nickname"], "三三三")
+        self.assertFalse(os.path.exists(cli.auth_file + ".tmp"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
