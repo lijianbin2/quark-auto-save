@@ -20,11 +20,13 @@ from sdk.cloudsaver import CloudSaver
 from sdk.pansou import PanSou
 from datetime import timedelta
 import subprocess
+import tempfile
 import requests
 import hashlib
 import logging
 import traceback
 import base64
+import time
 import sys
 import os
 import re
@@ -140,6 +142,144 @@ def open_api_client():
     return QuarkOpenApi(OPEN_AUTH_PATH, device_name="quark-auto-save")
 
 
+# ---------------------------------------------------------------- 定时规则
+def build_crontab(schedule):
+    """hours/days/custom → cron，返回 (cron, err)"""
+    try:
+        mode = (schedule.get("mode") or "hours").strip()
+        if mode == "custom":
+            raw = str(schedule.get("raw") or "").strip()
+            if not raw:
+                return "", "请输入自定义 Cron 表达式"
+            CronTrigger.from_crontab(raw)
+            return raw, ""
+        every = int(schedule.get("every") or 0)
+        at = (schedule.get("at") or "08:00").strip()
+        if mode == "days":
+            if every < 1 or every > 30:
+                return "", "每 N 天：天数请填 1-30"
+            m = re.match(r"^(\d{1,2}):(\d{1,2})$", at)
+            if not m:
+                return "", "时间格式应为 HH:MM"
+            hh, mm = int(m.group(1)), int(m.group(2))
+            if hh > 23 or mm > 59:
+                return "", "时间超出范围"
+            return f"{mm} {hh} */{every} * *", ""
+        if mode != "hours":
+            return "", "不支持的定时模式"
+        if every < 1 or every > 24:
+            return "", "每 N 小时：小时数请填 1-24"
+        return (f"0 */{every} * * *" if every > 1 else "0 * * * *"), ""
+    except Exception as e:
+        return "", f"定时设置无效：{e}"
+
+
+def parse_crontab(cron):
+    """常见 cron 反推回界面值，其他保留 custom/raw"""
+    raw = (cron or "").strip()
+    try:
+        parts = raw.split()
+        if len(parts) == 5:
+            mm, hh, dom, month, dow = parts
+            m = re.match(r"^\*/(\d+)$", dom)
+            if (m and 1 <= int(m.group(1)) <= 30 and mm.isdigit() and hh.isdigit()
+                    and month == "*" and dow == "*"):
+                return {"mode": "days", "every": int(m.group(1)),
+                        "at": f"{int(hh):02d}:{int(mm):02d}"}
+            m = re.match(r"^\*/(\d+)$", hh)
+            if (m and 1 <= int(m.group(1)) <= 24 and mm == "0"
+                    and dom == "*" and month == "*" and dow == "*"):
+                return {"mode": "hours", "every": int(m.group(1)), "at": "08:00"}
+            if hh == "*" and mm == "0" and dom == "*" and month == "*" and dow == "*":
+                return {"mode": "hours", "every": 1, "at": "08:00"}
+    except Exception:
+        pass
+    if raw:
+        return {"mode": "custom", "raw": raw}
+    return {"mode": "hours", "every": 1, "at": "08:00"}
+
+
+# ---------------------------------------------------------------- 云端备份
+BACKUP_PREFIX = "qas_config_"
+BACKUP_KEEP = 5
+
+
+def _backup_conf():
+    cb = config_data.get("cloud_backup")
+    if not isinstance(cb, dict):
+        cb = {}
+        config_data["cloud_backup"] = cb
+    cb.setdefault("dir", "_backup")
+    cb.setdefault("last_backup", "")
+    return cb
+
+
+def _backup_dir():
+    return (_backup_conf().get("dir") or "_backup").strip().strip("/") or "_backup"
+
+
+def _backup_list(cli=None):
+    cli = cli or open_api_client()
+    fid = cli.resolve_path("/" + _backup_dir(), create=False)
+    if not fid:
+        return []
+    out = []
+    for it in cli.walk_dir(fid):
+        name = it.get("filename") or ""
+        if name.startswith(BACKUP_PREFIX) and name.endswith(".json"):
+            out.append({"name": name, "fid": it.get("fid"),
+                        "size": it.get("size"), "mtime": it.get("updated_at") or it.get("created_at")})
+    out.sort(key=lambda x: x["mtime"] or 0, reverse=True)
+    return out
+
+
+def _backup_save():
+    cli = open_api_client()
+    fid = cli.resolve_path("/" + _backup_dir(), create=True)
+    name = f"{BACKUP_PREFIX}{time.strftime('%Y%m%d_%H%M%S')}.json"
+    tmp = os.path.join(tempfile.gettempdir(), name)
+    payload = dict(config_data)
+    payload.pop("webui", None)          # 不把管理密码备份到网盘
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    try:
+        cli.upload_file(tmp, fid, name)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    cfg = _backup_conf()
+    cfg["last_backup"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    Config.write_json(CONFIG_PATH, config_data)
+    # 只保留最近 N 份
+    files = _backup_list(cli)
+    for old in files[BACKUP_KEEP:]:
+        try:
+            cli.remove([old["fid"]])
+        except Exception:
+            pass
+    return {"name": name, "kept": min(len(files) or 1, BACKUP_KEEP)}
+
+
+def _backup_restore(name):
+    cli = open_api_client()
+    files = _backup_list(cli)
+    target = next((f for f in files if f["name"] == name), None)
+    if not target:
+        raise ValueError("云端没有这个备份文件")
+    tmp = os.path.join(tempfile.gettempdir(), "qas_restore.json")
+    cli.download_file(target["fid"], tmp)
+    with open(tmp, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict) or "tasklist" not in payload:
+        raise ValueError("备份文件不是有效的 QAS 配置")
+    payload["webui"] = config_data.get("webui", {})
+    payload.setdefault("auth_mode", get_auth_mode())
+    Config.write_json(CONFIG_PATH, payload)
+    return payload
+
+
 def get_login_token():
     username = config_data["webui"]["username"]
     password = config_data["webui"]["password"]
@@ -218,6 +358,9 @@ def get_data():
     data["task_plugins_config_default"] = task_plugins_config_default
     data["auth_mode"] = get_auth_mode()
     data["open_auth"] = open_auth_status()
+    data["schedule"] = parse_crontab(data.get("crontab", ""))
+    data["last_run"] = data.get("last_run", {})
+    data["cloud_backup"] = data.get("cloud_backup") or {"dir": "_backup", "last_backup": ""}
     return jsonify({"success": True, "data": data})
 
 
@@ -234,6 +377,12 @@ def open_auth_status(verify=False):
             "nickname": cli.auth.get("nickname", ""),
             "user_id": cli.auth.get("user_id", ""),
         }
+        exp = (cli.auth.get("refresh_token_expires_at")
+               or cli.auth.get("access_token_expires_at") or 0)
+        if exp:
+            expire_at = time.localtime(exp / 1000)
+            status["expires_at"] = time.strftime("%Y-%m-%d", expire_at)
+            status["days_left"] = max(0, int((exp / 1000 - time.time()) // 86400))
         if verify:
             try:
                 info = cli.probe_user()
@@ -296,6 +445,55 @@ def api_diag_probe():
                 "elapsed": round(_time.time() - start, 2), "error": str(e)[:160],
             })
     return jsonify({"success": True, "data": result})
+
+
+@app.route("/api/backup/list")
+def api_backup_list():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    try:
+        return jsonify({"success": True, "data": {
+            "dir": _backup_dir(), "files": _backup_list(),
+            "last_backup": _backup_conf().get("last_backup", ""),
+        }})
+    except QuarkOpenError as e:
+        return jsonify({"success": False, "message": e.message})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
+
+
+@app.route("/api/backup/save", methods=["POST"])
+def api_backup_save():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    try:
+        info = _backup_save()
+        logging.info(f">>> 配置已备份到网盘 {info['name']}")
+        return jsonify({"success": True, "data": info})
+    except QuarkOpenError as e:
+        return jsonify({"success": False, "message": e.message})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
+
+
+@app.route("/api/backup/restore", methods=["POST"])
+def api_backup_restore():
+    global config_data
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    name = (request.json or {}).get("name", "")
+    if not name:
+        return jsonify({"success": False, "message": "缺少备份文件名"})
+    try:
+        payload = _backup_restore(name)
+        config_data = payload
+        reload_tasks()
+        logging.info(f">>> 已从云端备份恢复配置：{name}")
+        return jsonify({"success": True, "message": f"已恢复 {name}"})
+    except QuarkOpenError as e:
+        return jsonify({"success": False, "message": e.message})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
 
 
 @app.route("/api/open_auth/status")
@@ -372,8 +570,15 @@ def update():
         return jsonify({"success": False, "message": "未登录"})
     # 使用允许列表防止批量赋值攻击
     allowed_keys = ["cookie", "crontab", "push_config", "tasklist",
-                    "magic_regex", "plugins", "source", "auth_mode"]
-    for key, value in request.json.items():
+                    "magic_regex", "plugins", "source", "auth_mode", "cloud_backup"]
+    payload = dict(request.json or {})
+    # 友好的定时设置 → crontab
+    if payload.get("schedule"):
+        cron, err = build_crontab(payload.pop("schedule"))
+        if err:
+            return jsonify({"success": False, "message": err}), 400
+        payload["crontab"] = cron
+    for key, value in payload.items():
         if key in allowed_keys:
             config_data.update({key: value})
     Config.write_json(CONFIG_PATH, config_data)

@@ -69,22 +69,48 @@
         <form @submit.prevent="saveConfig" @keydown.enter.prevent>
 
           <div v-if="activeTab === 'config'">
-            <div class="row title">
-              <div class="col-10">
-                <h2><i class="bi bi-cookie"></i> Cookie</h2>
+            <!-- 官方授权接入：显示授权状态，不再需要 Cookie -->
+            <template v-if="formData.auth_mode === 'openapi'">
+              <div class="row title">
+                <div class="col-10">
+                  <h2><i class="bi bi-person-badge"></i> 夸克账号</h2>
+                </div>
+                <div class="col-2 text-right">
+                  <a class="btn btn-outline-primary" href="/open_auth" target="_blank" title="官方授权管理">
+                    <i class="bi bi-shield-check"></i>
+                  </a>
+                </div>
               </div>
-              <div class="col-2 text-right">
-                <button type="button" class="btn btn-outline-primary" @click="addCookie()">+</button>
+              <div class="alert" :class="authStatus.authorized ? 'alert-success' : 'alert-warning'">
+                <div v-if="authStatus.authorized">
+                  ✅ 已授权：<b>{{ authStatus.nickname || authStatus.user_id }}</b>
+                  <span v-if="authStatus.days_left !== undefined">（授权剩余 {{ authStatus.days_left }} 天<span v-if="authStatus.expires_at">，{{ authStatus.expires_at }} 到期</span>）</span>
+                </div>
+                <div v-else>尚未授权，点右上角按钮完成授权（不需要 Cookie）</div>
+                <div class="mt-2">
+                  <button type="button" class="btn btn-sm btn-outline-primary" @click="verifyAuth()">校验授权</button>
+                  <button type="button" class="btn btn-sm btn-outline-danger" @click="logoutAuth()">退出登录</button>
+                </div>
               </div>
-            </div>
-            <p>1. 所有账号执行签到，纯<a class="" href="https://github.com/Cp0204/quark-auto-save/wiki/使用技巧集锦#每日签到领空间">签到</a>只需移动端参数即可！</p>
-            <p>2. 仅第一个账号执行转存，请自行确认顺序。<b>最好是手机验证码<a target="_blank" href="https://pan.quark.cn/">登录</a>，CK比较完整！</b>如需签到参数附在CK后面。</p>
-            <div v-for="(value, index) in formData.cookie" :key="index" class="input-group mb-2">
-              <input type="text" v-model="formData.cookie[index]" class="form-control" placeholder="打开 pan.quark.com 按 F12 抓取">
-              <div class="input-group-append">
-                <button type="button" class="btn btn-outline-danger" @click="removeCookie(index)">-</button>
+            </template>
+            <template v-else>
+              <div class="row title">
+                <div class="col-10">
+                  <h2><i class="bi bi-cookie"></i> Cookie</h2>
+                </div>
+                <div class="col-2 text-right">
+                  <button type="button" class="btn btn-outline-primary" @click="addCookie()">+</button>
+                </div>
               </div>
-            </div>
+              <p>1. 所有账号执行签到，纯<a class="" href="https://github.com/Cp0204/quark-auto-save/wiki/使用技巧集锦#每日签到领空间">签到</a>只需移动端参数即可！</p>
+              <p>2. 仅第一个账号执行转存，请自行确认顺序。<b>最好是手机验证码<a target="_blank" href="https://pan.quark.cn/">登录</a>，CK比较完整！</b>如需签到参数附在CK后面。</p>
+              <div v-for="(value, index) in formData.cookie" :key="index" class="input-group mb-2">
+                <input type="text" v-model="formData.cookie[index]" class="form-control" placeholder="打开 pan.quark.com 按 F12 抓取">
+                <div class="input-group-append">
+                  <button type="button" class="btn btn-outline-danger" @click="removeCookie(index)">-</button>
+                </div>
+              </div>
+            </template>
 
             <div class="row title">
               <div class="col">
@@ -94,12 +120,42 @@
                 </span>
               </div>
             </div>
-            <div class="input-group mb-2">
-              <div class="input-group-prepend">
-                <span class="input-group-text">Crontab</span>
+            <div class="form-group row mb-2" style="align-items:center">
+              <div class="col-auto">
+                <div class="form-check form-check-inline">
+                  <input class="form-check-input" type="radio" id="sch-hours" value="hours" v-model="formData.schedule.mode">
+                  <label class="form-check-label" for="sch-hours">每</label>
+                </div>
+                <input type="number" min="1" max="24" class="form-control d-inline-block" style="width:70px"
+                       v-model.number="formData.schedule.every" :disabled="formData.schedule.mode !== 'hours'">
+                <span class="ml-1">小时</span>
               </div>
-              <input type="text" v-model="formData.crontab" class="form-control" placeholder="必填">
+              <div class="col-auto">
+                <div class="form-check form-check-inline">
+                  <input class="form-check-input" type="radio" id="sch-days" value="days" v-model="formData.schedule.mode">
+                  <label class="form-check-label" for="sch-days">每</label>
+                </div>
+                <input type="number" min="1" max="30" class="form-control d-inline-block" style="width:70px"
+                       v-model.number="formData.schedule.every" :disabled="formData.schedule.mode !== 'days'">
+                <span class="ml-1">天</span>
+                <input type="time" class="form-control d-inline-block ml-2" style="width:110px"
+                       v-model="formData.schedule.at" :disabled="formData.schedule.mode !== 'days'">
+              </div>
+              <div class="col-auto">
+                <div class="form-check form-check-inline">
+                  <input class="form-check-input" type="radio" id="sch-custom" value="custom" v-model="formData.schedule.mode">
+                  <label class="form-check-label" for="sch-custom">自定义</label>
+                </div>
+                <input type="text" class="form-control d-inline-block" style="width:180px" placeholder="0 8,18 * * *"
+                       v-model="formData.schedule.raw" :disabled="formData.schedule.mode !== 'custom'">
+              </div>
             </div>
+            <p class="text-muted mb-1">
+              实际规则：<code>{{ formData.schedule.mode === 'custom' ? (formData.schedule.raw || '未填写') : (formData.schedule.mode === 'days' ? ('0 ' + (formData.schedule.at || '08:00').split(':')[1] + ' ' + (formData.schedule.at || '08:00').split(':')[0] + ' */' + formData.schedule.every + ' * *') : ('0 */' + formData.schedule.every + ' * * *')) }}</code>，保存后生效
+            </p>
+            <p class="text-muted mb-2" v-if="lastRun.at">
+              🕒 上次运行：{{ lastRun.at }}（耗时 {{ lastRun.duration }} 秒，转存 {{ lastRun.saved }} 项）
+            </p>
 
             <div class="row title" title="通知推送，支持多个渠道，见Wiki">
               <div class="col-8">
@@ -110,6 +166,7 @@
               </div>
               <div class="col-4 text-right">
                 <button type="button" class="btn btn-success" title="通知推送测试" @click="testPush()"><i class="bi bi-lightning"></i></button>
+                <button type="button" class="btn btn-outline-info" title="快速添加 PushPlus（微信推送）" @click="addPushPlus()">PushPlus</button>
                 <button type="button" class="btn btn-outline-primary" @click="addPush()">+</button>
               </div>
             </div>
@@ -123,6 +180,38 @@
               <input type="text" v-model="formData.push_config[key]" class="form-control">
               <div class="input-group-append">
                 <button type="button" class="btn btn-outline-danger" @click="removePush(key)">-</button>
+              </div>
+            </div>
+
+            <div class="row title" title="把配置备份到夸克网盘，重装/换机后可一键恢复">
+              <div class="col-8">
+                <h2 style="display: inline-block;"><i class="bi bi-cloud-arrow-up"></i> 云端备份</h2>
+                <span class="badge badge-pill badge-light">夸克网盘</span>
+              </div>
+              <div class="col-4 text-right">
+                <button type="button" class="btn btn-success" title="立即备份" @click="backupNow()"><i class="bi bi-cloud-arrow-up"></i></button>
+                <button type="button" class="btn btn-outline-primary" title="刷新备份列表" @click="loadBackups()"><i class="bi bi-arrow-clockwise"></i></button>
+              </div>
+            </div>
+            <div class="input-group mb-2">
+              <div class="input-group-prepend">
+                <span class="input-group-text">备份目录</span>
+              </div>
+              <input type="text" class="form-control" v-model="formData.cloud_backup.dir" placeholder="_backup">
+              <div class="input-group-append">
+                <span class="input-group-text">云端保留最近 5 份</span>
+              </div>
+            </div>
+            <p class="text-muted mb-2" v-if="cloudBackup.last_backup">上次备份：{{ cloudBackup.last_backup }}
+              <span v-if="!cloudBackup.files.length">（还没有备份文件）</span>
+            </p>
+            <div v-for="f in cloudBackup.files" :key="f.name" class="input-group input-group-sm mb-1">
+              <div class="input-group-prepend">
+                <span class="input-group-text"><i class="bi bi-file-earmark-text"></i></span>
+              </div>
+              <input type="text" class="form-control" :value="f.name" readonly>
+              <div class="input-group-append">
+                <button type="button" class="btn btn-outline-warning" @click="restoreBackup(f.name)">恢复</button>
               </div>
             </div>
 
@@ -665,6 +754,9 @@
           runweek: [1, 2, 3, 4, 5, 6, 7]
         },
         run_log: "",
+        authStatus: {},
+        lastRun: {},
+        cloudBackup: { dir: "_backup", files: [], last_backup: "" },
         taskDirs: [""],
         taskDirSelected: "",
         taskNameFilter: "",
@@ -797,7 +889,19 @@
                   enable: ""
                 };
               }
+              // 定时规则兜底
+              if (!config_data.schedule) {
+                config_data.schedule = { mode: "hours", every: 8, at: "08:00", raw: "" };
+              }
+              if (!config_data.cloud_backup) {
+                config_data.cloud_backup = { dir: "_backup", last_backup: "" };
+              }
+              this.authStatus = config_data.open_auth || {};
+              this.lastRun = config_data.last_run || {};
+              this.cloudBackup.dir = config_data.cloud_backup.dir;
+              this.cloudBackup.last_backup = config_data.cloud_backup.last_backup || "";
               this.formData = config_data;
+              this.loadBackups();
               setTimeout(() => {
                 this.configModified = false;
               }, 100);
@@ -848,6 +952,62 @@
         },
         testPush() {
           this.runScriptNow(1, true);
+        },
+        addPushPlus() {
+          if (!this.formData.push_config.PUSH_PLUS_TOKEN) {
+            this.$set(this.formData.push_config, "PUSH_PLUS_TOKEN", "");
+          }
+          if (!this.formData.push_config.PUSH_PLUS_USER) {
+            this.$set(this.formData.push_config, "PUSH_PLUS_USER", "");
+          }
+          this.showToast("已添加 PushPlus，填 Token 后点保存", "success");
+        },
+        verifyAuth() {
+          axios.get('/api/open_auth/status?verify=1')
+            .then(r => {
+              if (r.data.success) {
+                this.authStatus = r.data.data;
+                this.showToast(this.authStatus.authorized ? "授权有效" : "授权无效", this.authStatus.authorized ? "success" : "error");
+              }
+            });
+        },
+        logoutAuth() {
+          if (!confirm("确定撤销本设备的夸克授权吗？撤销后需重新授权。")) return;
+          axios.post('/api/open_auth/logout').then(r => {
+            this.showToast(r.data.success ? "已撤销授权" : "撤销失败", r.data.success ? "success" : "error");
+            this.verifyAuth();
+          });
+        },
+        loadBackups() {
+          axios.get('/api/backup/list').then(r => {
+            if (r.data.success) {
+              this.cloudBackup.files = r.data.data.files || [];
+              this.cloudBackup.last_backup = r.data.data.last_backup || "";
+              if (r.data.data.dir) this.formData.cloud_backup.dir = r.data.data.dir;
+            }
+          }).catch(() => { });
+        },
+        backupNow() {
+          this.showToast("正在备份到夸克网盘…", "success");
+          axios.post('/api/backup/save').then(r => {
+            if (r.data.success) {
+              this.showToast("已备份：" + r.data.data.name, "success");
+              this.loadBackups();
+            } else {
+              this.showToast(r.data.message || "备份失败", "error");
+            }
+          }).catch(e => this.showToast("备份失败：" + e, "error"));
+        },
+        restoreBackup(name) {
+          if (!confirm("用云端备份覆盖当前配置吗？\n" + name)) return;
+          axios.post('/api/backup/restore', { name: name }).then(r => {
+            if (r.data.success) {
+              this.showToast("已恢复，正在重新加载…", "success");
+              setTimeout(() => location.reload(), 800);
+            } else {
+              this.showToast(r.data.message || "恢复失败", "error");
+            }
+          }).catch(e => this.showToast("恢复失败：" + e, "error"));
         },
         addPush() {
           key = prompt("增加的键名", "");

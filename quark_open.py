@@ -466,6 +466,86 @@ class OpenApi:
         return self._request("GET", "/open/v1/file/info",
                              params={"fid": fid, "fetch_full_path": 1})
 
+    # ------------------------------------------------------- 上传 / 下载（备份用）
+    def upload_file(self, file_path, pdir_fid="0", file_name=None):
+        """上传单个文件（秒传优先，其次分片直传），返回 fid"""
+        name = file_name or os.path.basename(str(file_path))
+        size = os.path.getsize(file_path)
+        sha1 = hashlib.sha1()
+        md5 = hashlib.md5()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                sha1.update(chunk)
+                md5.update(chunk)
+
+        pre = self._request("POST", "/open/v1/file/upload_pre", json_body={
+            "file_name": name,
+            "size": size,
+            "sha1": sha1.hexdigest(),
+            "md5": md5.hexdigest(),
+            "pdir_fid": str(pdir_fid),
+            "format_type": name.rsplit(".", 1)[-1] if "." in name else "",
+            "same_path_file_reuse": True,
+            "parallel_upload": True,
+            "hash_update": False,
+            "device_id": self.device_id,
+        })
+        if pre.get("finish") == 1 and pre.get("fid"):
+            return pre["fid"]          # 秒传命中
+
+        task_id = pre.get("task_id")
+        part_size = int(pre.get("part_size") or 0) or max(size, 1)
+        count = max(1, (size + part_size - 1) // part_size)
+        parts = [
+            {"part_number": i + 1,
+             "part_size": (min(part_size, size - i * part_size) if size else 0)}
+            for i in range(count)
+        ]
+        urls = pre.get("upload_urls") or self._request(
+            "POST", "/open/v1/file/get_upload_urls",
+            json_body={"task_id": task_id, "part_info_list": parts},
+        ).get("upload_urls") or []
+
+        etags = {}
+        common = dict(pre.get("common_headers") or {})
+        with open(file_path, "rb") as f:
+            for u in urls:
+                pn = int(u.get("part_number", 1))
+                f.seek((pn - 1) * part_size)
+                chunk = f.read(part_size)
+                headers = dict(common)
+                headers["Authorization"] = (u.get("signature_info") or {}).get("signature", "")
+                resp = self.session.put(u["upload_url"], data=chunk, timeout=180,
+                                        headers=headers)
+                if not resp.ok:
+                    raise OpenApiError(resp.status_code, f"分片 {pn} 上传失败: {resp.text[:160]}")
+                etags[pn] = resp.headers.get("ETag") or ""   # 必须保留引号，否则 finish 报 43001
+        fin = self._request("POST", "/open/v1/file/upload_finish", json_body={
+            "task_id": task_id,
+            "part_info_list": [{"part_number": k, "etag": v} for k, v in sorted(etags.items())],
+        })
+        if not fin.get("fid"):
+            raise OpenApiError(-1, "上传未完成")
+        return fin["fid"]
+
+    def download_file(self, fid, save_path):
+        data = self.download_urls([fid])
+        items = data if isinstance(data, list) else (data.get("list") or [])
+        if not items:
+            raise OpenApiError(-1, "取下载地址失败")
+        url = items[0].get("download_url")
+        resp = self.session.get(
+            url, timeout=180, stream=True,
+            cookies={"x_pan_client_id": CLIENT_ID,
+                     "x_pan_access_token": self.access_token},
+        )
+        if not resp.ok:
+            raise OpenApiError(resp.status_code, "下载失败")
+        with open(save_path, "wb") as f:
+            for chunk in resp.iter_content(1 << 20):
+                f.write(chunk)
+        return save_path
+
     # ------------------------------------------------------------------ 任务
     def task_query(self, task_id):
         return self._request("POST", "/open/v1/task/query", json_body={"task_id": task_id})

@@ -1461,6 +1461,8 @@ def do_save(account, tasklist=[]):
             )
 
     # 执行任务
+    saved_total = 0
+    run_start = datetime.now()
     for index, task in enumerate(tasklist):
         print()
         print(f"#{index+1}------------------")
@@ -1483,6 +1485,11 @@ def do_save(account, tasklist=[]):
             print(f"任务不在运行周期内，跳过")
         else:
             is_new_tree = account.do_save_task(task)
+            if is_new_tree:
+                try:
+                    saved_total += is_new_tree.size(1)
+                except Exception:
+                    pass
 
             # 补充任务的插件配置
             def merge_dicts(a, b):
@@ -1518,6 +1525,12 @@ def do_save(account, tasklist=[]):
                 CONFIG_DATA["tasklist"] = data["tasklist"]
             if data.get("config"):
                 CONFIG_DATA["plugins"][plugin_name] = data["config"]
+    # 记录本次运行结果，供管理页展示
+    CONFIG_DATA["last_run"] = {
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "saved": saved_total,
+        "duration": round((datetime.now() - run_start).total_seconds(), 1),
+    }
     print()
 
 
