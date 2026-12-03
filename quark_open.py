@@ -42,6 +42,7 @@ RETRY_TIMES = 3
 # 客态接口用「短连接超时 + 长读取超时」：连接偶发失败时快速切换重试
 ANON_TIMEOUT = (4, 20)
 SHARE_CACHE_TTL = 600
+ANON_HOSTS = ("drive-pc.quark.cn", "drive-m.quark.cn")
 _share_cache = {}
 
 # 容器里通常没有 IPv6 出口，而夸克域名同时有 AAAA 记录，
@@ -293,20 +294,30 @@ class OpenApi:
     # 开放平台没有暴露分享详情接口，但分享的读取本身是免登录的，
     # 这里直接走夸克网盘的客态接口（不携带任何登录态 / Cookie）。
     def _anon_request(self, method, url, **kwargs):
-        """客态接口：带超时与退避重试（服务器到夸克偶发连接失败）。"""
+        """客态接口：主机热备 + 退避重试。
+
+        drive-pc 与 drive-m 是同一套接口的不同入口；实测这台服务器对
+        drive-pc 的首个连接经常超时，而对 drive-m 一次就通，所以失败就切。
+        """
         kwargs.setdefault("timeout", ANON_TIMEOUT)
+        candidates = [url]
+        for host in ANON_HOSTS[1:]:
+            if ANON_HOSTS[0] in url:
+                candidates.append(url.replace(ANON_HOSTS[0], host))
         last = None
-        for attempt in range(RETRY_TIMES):
-            try:
-                return self.session.request(method, url, **kwargs).json()
-            except (requests.Timeout, requests.ConnectionError) as e:
-                last = e
-                time.sleep(0.5 + attempt)
-            except Exception as e:
-                raise OpenApiError(500, f"网络异常: {e}")
+        for candidate in candidates:
+            for attempt in range(2):
+                try:
+                    return self.session.request(method, candidate, **kwargs).json()
+                except (requests.Timeout, requests.ConnectionError) as e:
+                    last = e
+                    time.sleep(0.3 * (attempt + 1))
+                except Exception as e:
+                    raise OpenApiError(500, f"网络异常: {e}")
         raise OpenApiError(500, f"网络异常: {last}")
 
-    def anon_share_token(self, pwd_id, passcode=""):
+    def anon_share_meta(self, pwd_id, passcode=""):
+        """客态分享元信息：{stoken, title}（带缓存）"""
         cache_key = f"{pwd_id}|{passcode or ''}"
         cached = _share_cache.get(cache_key)
         if cached and time.time() - cached[0] < SHARE_CACHE_TTL:
@@ -319,9 +330,13 @@ class OpenApi:
         )
         if resp.get("code") != 0:
             raise OpenApiError(resp.get("code", -1), resp.get("message") or "分享不可用")
-        stoken = resp["data"]["stoken"]
-        _share_cache[cache_key] = (time.time(), stoken)
-        return stoken
+        data = resp["data"]
+        meta = {"stoken": data["stoken"], "title": data.get("title", "")}
+        _share_cache[cache_key] = (time.time(), meta)
+        return meta
+
+    def anon_share_token(self, pwd_id, passcode=""):
+        return self.anon_share_meta(pwd_id, passcode)["stoken"]
 
     def anon_share_page(self, pwd_id, stoken, pdir_fid="0", page=1, size=50):
         url = "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail"

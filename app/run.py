@@ -511,10 +511,12 @@ def get_share_detail():
     stoken = request.json.get("stoken", "")
     account = new_account()
     pwd_id, passcode, pdir_fid, paths = account.extract_url(shareurl)
+    share_title = ""
     if not stoken:
         get_stoken = account.get_stoken(pwd_id, passcode)
         if get_stoken.get("status") == 200:
             stoken = get_stoken["data"]["stoken"]
+            share_title = (get_stoken.get("data") or {}).get("title", "")
         else:
             return jsonify(
                 {"success": False, "data": {"error": get_stoken.get("message")}}
@@ -534,6 +536,14 @@ def get_share_detail():
         for i in share_detail["data"].get("full_path", [])
     ] or paths
     data["stoken"] = stoken
+    # 分享标题：子目录分享链接下接口可能不返回 share 元信息，做兜底，
+    # 否则前端拿空标题去替换 TASKNAME，保存路径会变成 /来自：分享/
+    share_meta = data.get("share") or {}
+    if not share_meta.get("title"):
+        share_meta["title"] = share_title or (
+            data["paths"][-1]["name"] if data["paths"] else ""
+        )
+        data["share"] = share_meta
 
     # 过滤 01x.mp4 类型无效视频格式
     if os.getenv("FILTER_INVALID_VIDEO", "true") == "true":

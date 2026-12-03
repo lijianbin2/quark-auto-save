@@ -1157,11 +1157,11 @@ class QuarkOpen(Quark):
     # ---------------------------------------------------------------- 分享
     def get_stoken(self, pwd_id, passcode=""):
         try:
-            stoken = self.api.anon_share_token(pwd_id, passcode)
+            meta = self.api.anon_share_meta(pwd_id, passcode)
         except QuarkOpenError as e:
             status = 500 if "网络异常" in str(e.message) else 400
             return self._fail(e.message, status)
-        return self._ok({"stoken": stoken})
+        return self._ok({"stoken": meta["stoken"], "title": meta.get("title", "")})
 
     def get_detail(self, pwd_id, stoken, pdir_fid, _fetch_share=0, fetch_share_full_path=0):
         items, page = [], 1
@@ -1177,7 +1177,24 @@ class QuarkOpen(Quark):
                 break
             page += 1
         resp.setdefault("data", {})["list"] = items
+        # 浏览子目录时接口不返回 share 元信息，补一次根目录请求，保证标题可用
+        share = resp["data"].get("share") or {}
+        if not share.get("title"):
+            try:
+                root = self.api.anon_share_page(pwd_id, stoken, "0", page=1)
+                share = (root.get("data") or {}).get("share") or share
+            except QuarkOpenError:
+                pass
+            if not share.get("title"):
+                share = dict(share, title=self._share_title(pwd_id))
+            resp["data"]["share"] = share
         return resp
+
+    def _share_title(self, pwd_id):
+        try:
+            return self.api.anon_share_meta(pwd_id).get("title", "")
+        except Exception:
+            return ""
 
     # ---------------------------------------------------------------- 文件
     def get_fids(self, file_paths):

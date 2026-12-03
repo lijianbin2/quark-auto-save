@@ -937,8 +937,12 @@
               }
               this.$set(task, "shareurl_ban", share_detail.error);
             } else {
-              task.taskname = task.taskname == "" ? share_detail.share.title : task.taskname;
-              task.savepath = task.savepath.replace(/TASKNAME/g, share_detail.share.title);
+              const shareTitle = (share_detail.share && share_detail.share.title) || "";
+              task.taskname = task.taskname == "" ? shareTitle : task.taskname;
+              // 标题为空时不要把 TASKNAME 替换成空串，否则路径会变成 /来自：分享/
+              if (shareTitle) {
+                task.savepath = task.savepath.replace(/TASKNAME/g, shareTitle);
+              }
               this.$set(task, "shareurl_ban", undefined);
             }
           }).catch(error => {
