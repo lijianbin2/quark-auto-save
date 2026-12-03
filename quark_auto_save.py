@@ -962,55 +962,57 @@ class Quark:
                             share_file["file_name_re"] = file_name_re
                             need_save_list.append(share_file)
                 elif share_file["dir"]:
-                    # 存在并是一个目录，历遍子目录
-                    if task.get("update_subdir", False) and re.search(
-                        task["update_subdir"], share_file["file_name"]
-                    ):
-                        if task.get("update_subdir_resave_mode", False):
-                            # 重存模式：删除该目录下所有文件，重新转存
-                            print(f"重存子目录：{savepath}/{share_file['file_name']}")
-                            # 删除子目录、回收站中彻底删除
-                            subdir = next(
-                                (
-                                    f
-                                    for f in dir_file_list
-                                    if f["file_name"] == share_file["file_name"]
-                                ),
-                                None,
-                            )
-                            delete_return = self.delete([subdir["fid"]])
-                            self.query_task(delete_return["data"]["task_id"])
-                            recycle_list = self.recycle_list()
-                            record_id_list = [
-                                item["record_id"]
-                                for item in recycle_list
-                                if item["fid"] == subdir["fid"]
-                            ]
-                            self.recycle_remove(record_id_list)
-                            # 作为新文件添加到转存列表
-                            share_file["file_name_re"] = share_file["file_name"]
-                            need_save_list.append(share_file)
-                        else:
-                            # 递归模式
-                            print(f"检查子目录：{savepath}/{share_file['file_name']}")
-                            subdir_tree = self.dir_check_and_save(
-                                task,
-                                pwd_id,
-                                stoken,
+                    # 目标目录里已经存在同名文件夹：默认进入它做增量对比，只补新文件。
+                    # 以前只有配了「更子目录」才会递归进来，导致"第一次转存正常、
+                    # 之后子目录里的新文件永远同步不到"。
+                    matched_subdir = bool(task.get("update_subdir")) and bool(
+                        re.search(task["update_subdir"], share_file["file_name"])
+                    )
+                    if matched_subdir and task.get("update_subdir_resave_mode", False):
+                        # 重存模式：删除该目录下所有文件，重新转存
+                        print(f"重存子目录：{savepath}/{share_file['file_name']}")
+                        # 删除子目录、回收站中彻底删除
+                        subdir = next(
+                            (
+                                f
+                                for f in dir_file_list
+                                if f["file_name"] == share_file["file_name"]
+                            ),
+                            None,
+                        )
+                        delete_return = self.delete([subdir["fid"]])
+                        self.query_task(delete_return["data"]["task_id"])
+                        recycle_list = self.recycle_list()
+                        record_id_list = [
+                            item["record_id"]
+                            for item in recycle_list
+                            if item["fid"] == subdir["fid"]
+                        ]
+                        self.recycle_remove(record_id_list)
+                        # 作为新文件添加到转存列表
+                        share_file["file_name_re"] = share_file["file_name"]
+                        need_save_list.append(share_file)
+                    else:
+                        # 递归模式：逐层对比，只转存新增文件
+                        print(f"检查子目录：{savepath}/{share_file['file_name']}")
+                        subdir_tree = self.dir_check_and_save(
+                            task,
+                            pwd_id,
+                            stoken,
+                            share_file["fid"],
+                            f"{subdir_path}/{share_file['file_name']}",
+                        )
+                        if subdir_tree.size(1) > 0:
+                            # 合并子目录树
+                            tree.create_node(
+                                "📁" + share_file["file_name"],
                                 share_file["fid"],
-                                f"{subdir_path}/{share_file['file_name']}",
+                                parent=pdir_fid,
+                                data={
+                                    "is_dir": share_file["dir"],
+                                },
                             )
-                            if subdir_tree.size(1) > 0:
-                                # 合并子目录树
-                                tree.create_node(
-                                    "📁" + share_file["file_name"],
-                                    share_file["fid"],
-                                    parent=pdir_fid,
-                                    data={
-                                        "is_dir": share_file["dir"],
-                                    },
-                                )
-                                tree.merge(share_file["fid"], subdir_tree, deep=False)
+                            tree.merge(share_file["fid"], subdir_tree, deep=False)
             # 指定文件开始订阅/到达指定文件（含）结束历遍
             if share_file["fid"] == task.get("startfid", ""):
                 break
