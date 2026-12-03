@@ -398,6 +398,8 @@ class Quark:
         if "headers" in kwargs:
             headers = kwargs["headers"]
             del kwargs["headers"]
+        # 兜底超时：上游原本没有设置 timeout，网络抖动时会一直挂住
+        kwargs.setdefault("timeout", 30)
         if self.mparam and "share" in url and self.BASE_URL in url:
             url = url.replace(self.BASE_URL, self.BASE_URL_APP)
             kwargs["params"].update(

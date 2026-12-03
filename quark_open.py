@@ -15,6 +15,7 @@
 import hashlib
 import json
 import os
+import socket
 import time
 import uuid
 
@@ -38,6 +39,24 @@ ERR_TOKEN_INVALID = (11001, 31001)
 
 TIMEOUT = 30
 RETRY_TIMES = 3
+# 客态接口用「短连接超时 + 长读取超时」：连接偶发失败时快速切换重试
+ANON_TIMEOUT = (4, 20)
+SHARE_CACHE_TTL = 600
+_share_cache = {}
+
+# 容器里通常没有 IPv6 出口，而夸克域名同时有 AAAA 记录，
+# 走 IPv6 会先卡住十几秒才回落。这里只对夸克域名强制 IPv4。
+_IPV4_ONLY_SUFFIX = ("quark.cn",)
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _getaddrinfo_ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+    if isinstance(host, str) and any(host.endswith(s) for s in _IPV4_ONLY_SUFFIX):
+        family = socket.AF_INET
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _getaddrinfo_ipv4_first
 
 
 class OpenApiError(Exception):
@@ -49,7 +68,6 @@ class OpenApiError(Exception):
 
 class OpenApi:
     """夸克开放平台客户端：签名、令牌、文件/分享/转存操作。"""
-
     def __init__(self, auth_file="open_auth.json", device_name="quark-auto-save"):
         self.auth_file = auth_file
         self.device_name = device_name
@@ -274,20 +292,36 @@ class OpenApi:
     # ------------------------------------------------------- 分享（客态接口）
     # 开放平台没有暴露分享详情接口，但分享的读取本身是免登录的，
     # 这里直接走夸克网盘的客态接口（不携带任何登录态 / Cookie）。
+    def _anon_request(self, method, url, **kwargs):
+        """客态接口：带超时与退避重试（服务器到夸克偶发连接失败）。"""
+        kwargs.setdefault("timeout", ANON_TIMEOUT)
+        last = None
+        for attempt in range(RETRY_TIMES):
+            try:
+                return self.session.request(method, url, **kwargs).json()
+            except (requests.Timeout, requests.ConnectionError) as e:
+                last = e
+                time.sleep(0.5 + attempt)
+            except Exception as e:
+                raise OpenApiError(500, f"网络异常: {e}")
+        raise OpenApiError(500, f"网络异常: {last}")
+
     def anon_share_token(self, pwd_id, passcode=""):
+        cache_key = f"{pwd_id}|{passcode or ''}"
+        cached = _share_cache.get(cache_key)
+        if cached and time.time() - cached[0] < SHARE_CACHE_TTL:
+            return cached[1]
         url = "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token"
         body = {"pwd_id": pwd_id, "passcode": passcode or ""}
-        try:
-            resp = self.session.post(
-                url, params={"pr": "ucpro", "fr": "pc"}, json=body,
-                headers={"content-type": "application/json", "user-agent": ANON_UA},
-                timeout=TIMEOUT,
-            ).json()
-        except Exception as e:
-            raise OpenApiError(500, f"网络异常: {e}")
+        resp = self._anon_request(
+            "POST", url, params={"pr": "ucpro", "fr": "pc"}, json=body,
+            headers={"content-type": "application/json", "user-agent": ANON_UA},
+        )
         if resp.get("code") != 0:
             raise OpenApiError(resp.get("code", -1), resp.get("message") or "分享不可用")
-        return resp["data"]["stoken"]
+        stoken = resp["data"]["stoken"]
+        _share_cache[cache_key] = (time.time(), stoken)
+        return stoken
 
     def anon_share_page(self, pwd_id, stoken, pdir_fid="0", page=1, size=50):
         url = "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail"
@@ -297,14 +331,16 @@ class OpenApi:
             "_page": page, "_size": size, "_fetch_banner": 0, "_fetch_share": 1,
             "_fetch_total": 1, "_sort": "file_type:asc,updated_at:desc", "ver": 2,
         }
-        try:
-            resp = self.session.get(
-                url, params=params, headers={"user-agent": ANON_UA}, timeout=TIMEOUT
-            ).json()
-        except Exception as e:
-            raise OpenApiError(500, f"网络异常: {e}")
+        cache_key = f"page|{pwd_id}|{pdir_fid}|{page}|{size}|{stoken[:12]}"
+        cached = _share_cache.get(cache_key)
+        if cached and time.time() - cached[0] < 60:
+            return cached[1]
+        resp = self._anon_request(
+            "GET", url, params=params, headers={"user-agent": ANON_UA}
+        )
         if resp.get("code") != 0:
             raise OpenApiError(resp.get("code", -1), resp.get("message") or "分享读取失败")
+        _share_cache[cache_key] = (time.time(), resp)
         return resp
 
     def share_saveas(self, pwd_id, stoken, fid_list=None, fid_token_list=None,

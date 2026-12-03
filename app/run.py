@@ -200,7 +200,10 @@ def index():
     if not is_login():
         return redirect(url_for("login"))
     return render_template(
-        "index.html", version=app.config["APP_VERSION"], plugin_flags=PLUGIN_FLAGS
+        "index.html",
+        version=app.config["APP_VERSION"],
+        plugin_flags=PLUGIN_FLAGS,
+        default_savepath=config_data.get("default_savepath", "/来自：分享/TASKNAME"),
     )
 
 
@@ -255,6 +258,44 @@ def open_auth_page():
     if not is_login():
         return redirect(url_for("login"))
     return render_template("open_auth.html")
+
+
+@app.route("/api/diag/probe", methods=["POST"])
+def api_diag_probe():
+    """登录后可用的连通性探测：POST {"url": "...", "method": "GET"}"""
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    url = (request.json or {}).get("url", "")
+    if not url.startswith("http"):
+        return jsonify({"success": False, "message": "url 不合法"})
+    import time as _time
+
+    result = {"url": url, "ip": {}, "attempts": []}
+    import socket
+
+    host = url.split("/")[2]
+    for family, label in ((socket.AF_INET, "ipv4"), (socket.AF_INET6, "ipv6")):
+        try:
+            infos = socket.getaddrinfo(host, 443, family, socket.SOCK_STREAM)
+            result["ip"][label] = sorted({i[4][0] for i in infos})[:3]
+        except Exception as e:
+            result["ip"][label] = f"解析失败: {e}"
+    for timeout in (5, 10):
+        start = _time.time()
+        try:
+            resp = requests.get(url, timeout=timeout, headers={"User-Agent": "diag"})
+            result["attempts"].append({
+                "timeout": timeout, "ok": True, "status": resp.status_code,
+                "elapsed": round(_time.time() - start, 2),
+                "body": resp.text[:120],
+            })
+            break
+        except Exception as e:
+            result["attempts"].append({
+                "timeout": timeout, "ok": False,
+                "elapsed": round(_time.time() - start, 2), "error": str(e)[:160],
+            })
+    return jsonify({"success": True, "data": result})
 
 
 @app.route("/api/open_auth/status")
@@ -468,7 +509,7 @@ def get_share_detail():
         return jsonify({"success": False, "message": "未登录"})
     shareurl = request.json.get("shareurl", "")
     stoken = request.json.get("stoken", "")
-    account = Quark()
+    account = new_account()
     pwd_id, passcode, pdir_fid, paths = account.extract_url(shareurl)
     if not stoken:
         get_stoken = account.get_stoken(pwd_id, passcode)
