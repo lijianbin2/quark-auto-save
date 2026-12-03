@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>夸克官方授权</title>
+    <link rel="stylesheet" href="./static/css/bootstrap.min.css">
+    <link rel="stylesheet" href="./static/css/bootstrap-icons.min.css">
+    <style>
+        body {
+            background: #f5f7fb;
+            min-height: 100vh;
+            padding: 24px 0;
+        }
+
+        .card-box {
+            max-width: 720px;
+            margin: 0 auto 20px;
+            border-radius: 12px;
+            box-shadow: 0 2px 12px rgba(0, 0, 0, .06);
+        }
+
+        .step {
+            color: #6c757d;
+            font-size: .92rem;
+        }
+
+        code.url {
+            word-break: break-all;
+            user-select: all;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <div class="card card-box">
+            <div class="card-body">
+                <h4 class="mb-3"><i class="bi bi-shield-check"></i> 夸克网盘官方授权</h4>
+                <p class="step mb-2">
+                    本页面用「夸克网盘官方 Skill」的 OAuth 授权替换原来手工填写 Cookie 的接入方式。
+                    授权后只保存令牌（可随时撤销），不需要再复制 Cookie。
+                </p>
+                <div id="status" class="alert alert-secondary mb-3">正在读取授权状态…</div>
+
+                <div id="actions" class="mb-3" style="display:none">
+                    <button id="btn-begin" class="btn btn-primary"><i class="bi bi-box-arrow-in-right"></i> 开始授权</button>
+                    <button id="btn-mode" class="btn btn-outline-secondary ms-2" style="display:none"></button>
+                    <button id="btn-logout" class="btn btn-outline-danger ms-2" style="display:none">撤销授权</button>
+                    <a href="/" class="btn btn-link">返回管理页</a>
+                </div>
+
+                <div id="authbox" style="display:none">
+                    <div class="alert alert-info">
+                        <div class="mb-2"><strong>第 1 步：</strong>在浏览器（手机上也可以）打开下面的授权链接，登录夸克账号并点击「同意授权」。</div>
+                        <a id="authlink" href="#" target="_blank" rel="noopener"><code class="url"></code></a>
+                        <div class="mt-2"><strong>第 2 步：</strong>页面提示授权成功后回到本页面，下面会自动显示成功，无需手动操作。</div>
+                    </div>
+                    <div class="progress" style="height:6px">
+                        <div class="progress-bar progress-bar-striped progress-bar-animated" style="width:100%"></div>
+                    </div>
+                    <p class="step mt-2 mb-0">等待授权中……（最长 10 分钟）</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const $ = (id) => document.getElementById(id);
+        let pageCode = null, timer = null, deadline = 0;
+
+        function setStatus(html, cls) {
+            const el = $('status');
+            el.className = 'alert ' + (cls || 'alert-secondary') + ' mb-3';
+            el.innerHTML = html;
+        }
+
+        async function loadStatus() {
+            const r = await fetch('/api/open_auth/status').then(x => x.json());
+            const d = (r && r.data) || {};
+            $('actions').style.display = 'block';
+            $('btn-mode').style.display = 'inline-block';
+            if (d.authorized) {
+                setStatus(`✅ 已授权${d.nickname ? '：<strong>' + d.nickname + '</strong>' : ''}
+                    ${d.expires_in ? `（令牌剩余约 ${Math.round(d.expires_in / 60)} 分钟，过期自动续期）` : ''}
+                    ${d.error ? '<br><span class="text-danger">' + d.error + '</span>' : ''}`, 'alert-success');
+                $('btn-logout').style.display = 'inline-block';
+            } else {
+                setStatus('尚未授权。点击「开始授权」后会生成一次性授权链接。', 'alert-warning');
+                $('btn-logout').style.display = 'none';
+            }
+            return d;
+        }
+
+        $('btn-begin').onclick = async () => {
+            const r = await fetch('/api/open_auth/begin', { method: 'POST' }).then(x => x.json());
+            if (!r.success) { setStatus('❌ ' + (r.message || '生成授权链接失败'), 'alert-danger'); return; }
+            pageCode = r.data.page_code;
+            $('authlink').href = r.data.authorize_page_url;
+            $('authlink').querySelector('code').textContent = r.data.authorize_page_url;
+            $('authbox').style.display = 'block';
+            window.open(r.data.authorize_page_url, '_blank');
+            deadline = Date.now() + 10 * 60 * 1000;
+            poll();
+        };
+
+        async function poll() {
+            clearTimeout(timer);
+            if (!pageCode) return;
+            if (Date.now() > deadline) {
+                setStatus('⌛ 授权等待超时，请重新点击「开始授权」。', 'alert-warning');
+                $('authbox').style.display = 'none';
+                return;
+            }
+            try {
+                const r = await fetch('/api/open_auth/poll', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ page_code: pageCode })
+                }).then(x => x.json());
+                if (r.success && r.data.done) {
+                    $('authbox').style.display = 'none';
+                    pageCode = null;
+                    await loadStatus();
+                    return;
+                }
+                if (!r.success) {
+                    setStatus('❌ ' + (r.message || '轮询授权状态失败'), 'alert-danger');
+                }
+            } catch (e) { }
+            timer = setTimeout(poll, 2500);
+        }
+
+        $('btn-mode').onclick = async () => {
+            const r = await fetch('/api/open_auth/switch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode: 'openapi' })
+            }).then(x => x.json());
+            if (r.success) setStatus('✅ 接入方式已切换为「官方授权」', 'alert-success');
+        };
+
+        $('btn-logout').onclick = async () => {
+            if (!confirm('确定撤销本设备的夸克授权吗？撤销后需重新授权。')) return;
+            await fetch('/api/open_auth/logout', { method: 'POST' });
+            await loadStatus();
+        };
+
+        loadStatus();
+    </script>
+</body>
+
+</html>

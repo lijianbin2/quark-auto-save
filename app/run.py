@@ -32,6 +32,8 @@ import re
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
 from quark_auto_save import Quark, Config, MagicRename
+from quark_auto_save import QuarkOpen
+from quark_open import OpenApi as QuarkOpenApi, OpenApiError as QuarkOpenError
 
 print(
     r"""
@@ -107,6 +109,37 @@ def gen_md5(string):
     return md5.hexdigest()
 
 
+# ---------------------------------------------------------------- 接入方式
+OPEN_AUTH_PATH = os.environ.get(
+    "QAS_OPEN_AUTH_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(CONFIG_PATH)), "open_auth.json"),
+)
+
+
+def get_auth_mode():
+    """当前接入方式：cookie（浏览器 Cookie） / openapi（官方 Skill 授权）"""
+    mode = os.environ.get("QAS_AUTH_MODE") or config_data.get("auth_mode") or "cookie"
+    return str(mode).lower()
+
+
+def is_open_mode():
+    return get_auth_mode() in ("openapi", "open", "skill")
+
+
+def new_account():
+    """按当前接入方式创建账号对象"""
+    if is_open_mode():
+        return QuarkOpen(OPEN_AUTH_PATH)
+    cookies = config_data.get("cookie") or []
+    if not cookies:
+        raise ValueError("未配置 Cookie，且未启用官方授权接入")
+    return Quark(cookies[0])
+
+
+def open_api_client():
+    return QuarkOpenApi(OPEN_AUTH_PATH, device_name="quark-auto-save")
+
+
 def get_login_token():
     username = config_data["webui"]["username"]
     password = config_data["webui"]["password"]
@@ -180,7 +213,104 @@ def get_data():
     del data["webui"]
     data["api_token"] = get_login_token()
     data["task_plugins_config_default"] = task_plugins_config_default
+    data["auth_mode"] = get_auth_mode()
+    data["open_auth"] = open_auth_status()
     return jsonify({"success": True, "data": data})
+
+
+def open_auth_status():
+    """官方授权状态"""
+    try:
+        cli = open_api_client()
+        if not cli.is_authorized:
+            return {"authorized": False}
+        status = {
+            "authorized": True,
+            "device_id": cli.device_id,
+            "expires_in": cli.expires_in(),
+        }
+        try:
+            info = cli.user_info()
+            status["nickname"] = info.get("nickname")
+            status["user_id"] = info.get("user_id")
+        except QuarkOpenError as e:
+            status["error"] = e.message
+        return status
+    except Exception as e:
+        return {"authorized": False, "error": str(e)}
+
+
+@app.route("/open_auth")
+def open_auth_page():
+    """夸克官方授权引导页"""
+    if not is_login():
+        return redirect(url_for("login"))
+    return render_template("open_auth.html")
+
+
+@app.route("/api/open_auth/status")
+def api_open_auth_status():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    return jsonify({"success": True, "data": open_auth_status()})
+
+
+@app.route("/api/open_auth/begin", methods=["POST"])
+def api_open_auth_begin():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    try:
+        page = open_api_client().begin_auth()
+        return jsonify({"success": True, "data": page})
+    except QuarkOpenError as e:
+        return jsonify({"success": False, "message": e.message})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
+
+
+@app.route("/api/open_auth/poll", methods=["POST"])
+def api_open_auth_poll():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    page_code = (request.json or {}).get("page_code", "")
+    if not page_code:
+        return jsonify({"success": False, "message": "缺少 page_code"})
+    try:
+        cli = open_api_client()
+        code = cli.poll_auth(page_code)
+        if not code:
+            return jsonify({"success": True, "data": {"done": False}})
+        cli.exchange_auth_code(code)
+        logging.info(">>> 夸克官方授权成功")
+        return jsonify({"success": True, "data": {"done": True, "status": open_auth_status()}})
+    except QuarkOpenError as e:
+        return jsonify({"success": False, "message": e.message})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
+
+
+@app.route("/api/open_auth/switch", methods=["POST"])
+def api_open_auth_switch():
+    global config_data
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    mode = (request.json or {}).get("mode", "openapi").lower()
+    config_data["auth_mode"] = "openapi" if mode in ("openapi", "open", "skill") else "cookie"
+    Config.write_json(CONFIG_PATH, config_data)
+    reload_tasks()
+    logging.info(f">>> 接入方式切换为 {config_data['auth_mode']}")
+    return jsonify({"success": True, "data": {"auth_mode": config_data["auth_mode"]}})
+
+
+@app.route("/api/open_auth/logout", methods=["POST"])
+def api_open_auth_logout():
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    try:
+        open_api_client().revoke()
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)})
 
 
 # 更新数据
@@ -191,7 +321,7 @@ def update():
         return jsonify({"success": False, "message": "未登录"})
     # 使用允许列表防止批量赋值攻击
     allowed_keys = ["cookie", "crontab", "push_config", "tasklist",
-                    "magic_regex", "plugins", "source"]
+                    "magic_regex", "plugins", "source", "auth_mode"]
     for key, value in request.json.items():
         if key in allowed_keys:
             config_data.update({key: value})
@@ -228,6 +358,10 @@ def run_script_now():
             process_env["PUSH_CONFIG"] = json.dumps(
                 request.json.get("push_config", {}), ensure_ascii=False
             )
+            # 官方授权模式下透传令牌文件路径
+            if is_open_mode():
+                process_env["QAS_AUTH_MODE"] = "openapi"
+                process_env["QAS_OPEN_AUTH_FILE"] = OPEN_AUTH_PATH
         if tasklist:
             process_env["TASKLIST"] = json.dumps(tasklist, ensure_ascii=False)
         process = subprocess.Popen(
@@ -366,7 +500,7 @@ def get_share_detail():
         magic_regex = request.json.get("magic_regex", {})
         mr = MagicRename(magic_regex)
         mr.set_taskname(task.get("taskname", ""))
-        account = Quark(config_data["cookie"][0])
+        account = new_account()
         get_fids = account.get_fids([task.get("savepath", "")])
         if get_fids:
             dir_file_list = account.ls_dir(get_fids[0]["fid"])["data"]["list"]
@@ -426,7 +560,7 @@ def get_savepath_detail():
 
 
 def _get_file_list(fid: str = None, path: str = None):
-    account = Quark(config_data["cookie"][0])
+    account = new_account()
     paths = []
     if path and not fid:
         path = re.sub(r"/+", "/", path)
@@ -478,7 +612,7 @@ def delete_file():
     try:
         fid = request.json.get("fid") or _path_to_fid(request.json.get("path"))
         if fid:
-            account = Quark(config_data["cookie"][0])
+            account = new_account()
             response = account.delete([fid])
             response["success"] = response["code"] == 0
             return jsonify(response)
@@ -496,7 +630,7 @@ def rename_file():
         fid = request.json.get("fid") or _path_to_fid(request.json.get("path"))
         file_name = request.json.get("file_name")
         if fid and file_name:
-            account = Quark(config_data["cookie"][0])
+            account = new_account()
             response = account.rename(fid, file_name)
             response["success"] = response["code"] == 0
             return jsonify(response)

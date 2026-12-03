@@ -1,0 +1,449 @@
+# -*- coding: utf-8 -*-
+"""
+夸克网盘开放平台接入层（与「夸克网盘 Skill」官方 CLI 同源）
+
+原项目 quark-auto-save 通过浏览器 Cookie 访问 pan.quark.cn 的私有接口；
+本模块改为走夸克开放平台网关 https://open-api-drive.quark.cn：
+
+  1. OAuth 授权码换取 access_token / refresh_token（对应 Skill 的 login）
+  2. 每个请求携带 x-pan-client-id / x-pan-tm / x-pan-token 签名头
+  3. access_token 过期时用 refresh_token 自动续期
+
+对外只暴露 OpenAI 语义清晰的方法，Cookie 相关逻辑一律不再需要。
+"""
+
+import hashlib
+import json
+import os
+import time
+import uuid
+
+import requests
+
+BASE_URL = "https://open-api-drive.quark.cn"
+
+CLIENT_ID = "third_party_agent"
+SIGN_KEY = "cf134812e2de4032bd1cb7c3727e84b3"
+AGENT_ID = "quark-auto-save"
+DEFAULT_DEVICE_ID = "wild_claw"
+
+ANON_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 "
+    "Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
+)
+
+# 业务错误码
+ERR_TOKEN_INVALID = (11001, 31001)
+
+TIMEOUT = 30
+
+
+class OpenApiError(Exception):
+    def __init__(self, errno, message):
+        self.errno = errno
+        self.message = message or "未知错误"
+        super().__init__(f"[{errno}] {self.message}")
+
+
+class OpenApi:
+    """夸克开放平台客户端：签名、令牌、文件/分享/转存操作。"""
+
+    def __init__(self, auth_file="open_auth.json", device_name="quark-auto-save"):
+        self.auth_file = auth_file
+        self.device_name = device_name
+        self.auth = {}
+        self.session = requests.Session()
+        self._dir_cache = {"/": "0"}
+        self.load()
+
+    # ------------------------------------------------------------------ 令牌
+    def load(self):
+        try:
+            with open(self.auth_file, "r", encoding="utf-8") as f:
+                self.auth = json.load(f) or {}
+        except Exception:
+            self.auth = {}
+        self.auth.setdefault("client_device_id", self._gen_device_id())
+        return self.auth
+
+    def _gen_device_id(self):
+        return "qas-" + uuid.uuid4().hex[:16]
+
+    def save(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.auth_file)) or ".", exist_ok=True)
+        tmp = self.auth_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.auth, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.auth_file)
+
+    @property
+    def access_token(self):
+        return self.auth.get("access_token", "")
+
+    @property
+    def device_id(self):
+        return self.auth.get("device_id") or DEFAULT_DEVICE_ID
+
+    @property
+    def is_authorized(self):
+        return bool(self.auth.get("access_token"))
+
+    def expires_in(self):
+        exp = self.auth.get("access_token_expires_at") or 0
+        return max(0, int(exp / 1000 - time.time())) if exp else 0
+
+    # ------------------------------------------------------------------ 签名
+    @staticmethod
+    def _sign(method, path, tm):
+        raw = f"{method}&{path}&{tm}&{SIGN_KEY}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _request(self, method, path, params=None, json_body=None,
+                 need_auth=True, _retry=True):
+        method = method.upper()
+        tm = str(int(time.time() * 1000))
+        query = {"req_id": str(uuid.uuid4())}
+        if need_auth:
+            query["access_token"] = self.access_token
+            query["device_id"] = self.device_id
+        if params:
+            query.update(params)
+        headers = {
+            "x-pan-client-id": CLIENT_ID,
+            "x-pan-tm": tm,
+            "x-pan-token": self._sign(method, path, tm),
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "quark-auto-save/openapi",
+        }
+        try:
+            resp = self.session.request(
+                method, BASE_URL + path, params=query, json=json_body,
+                headers=headers, timeout=TIMEOUT,
+            )
+        except Exception as e:
+            raise OpenApiError(500, f"网络异常: {e}")
+        try:
+            payload = resp.json()
+        except Exception:
+            raise OpenApiError(resp.status_code, f"响应解析失败: {resp.text[:200]}")
+
+        errno = payload.get("errno", 0)
+        if payload.get("status") == 0 and errno == 0:
+            return payload.get("data") or {}
+
+        # access_token 失效 → 刷新后重试一次
+        if need_auth and _retry and errno in ERR_TOKEN_INVALID:
+            if self.refresh():
+                return self._request(method, path, params, json_body, need_auth, False)
+
+        msg = payload.get("error_info") or payload.get("agent_msg") or payload.get("msg") or ""
+        raise OpenApiError(errno or payload.get("status"), msg)
+
+    # ------------------------------------------------------------------ 授权
+    def begin_auth(self):
+        """生成授权页地址，返回 {authorize_page_url, page_code, device_id}"""
+        body = {
+            "client_device_id": self.auth.get("client_device_id"),
+            "device_name": self.device_name,
+            "agent_id": AGENT_ID,
+            "client_id": CLIENT_ID,
+            "work_dir": os.getcwd(),
+        }
+        data = self._request(
+            "POST", "/agent/v1/get_authorize_page_url", json_body=body, need_auth=False
+        )
+        if data.get("device_id"):
+            self.auth["device_id"] = data["device_id"]
+            self.save()
+        return data
+
+    def poll_auth(self, page_code):
+        """轮询授权结果，返回 agent_auth_code（未完成时为空）"""
+        data = self._request(
+            "GET", "/agent/v1/oauth/get_aac_by_pagecode",
+            params={"page_code": page_code}, need_auth=False,
+        )
+        return data.get("agent_auth_code") or ""
+
+    def exchange_auth_code(self, auth_code):
+        """用授权码换取令牌对并落盘"""
+        data = self._request(
+            "GET", "/agent/v1/oauth/agent_auth_code",
+            params={"agent_auth_code": auth_code}, need_auth=False,
+        )
+        if not data.get("access_token"):
+            raise OpenApiError(-1, "授权码换取令牌失败")
+        self.auth.update({
+            "access_token": data["access_token"],
+            "refresh_token": data.get("refresh_token", ""),
+            "access_token_expires_at": data.get("access_token_expires_at", 0),
+            "refresh_token_expires_at": data.get("refresh_token_expires_at", 0),
+            "device_id": data.get("device_id") or self.auth.get("device_id"),
+            "user_id": data.get("user_id", ""),
+            "authorized_at": int(time.time()),
+        })
+        self.save()
+        return self.auth
+
+    def refresh(self):
+        refresh_token = self.auth.get("refresh_token")
+        if not refresh_token:
+            return False
+        try:
+            data = self._request(
+                "POST", "/agent/v1/oauth/access_token/rotate",
+                json_body={"refresh_token": refresh_token, "device_id": self.device_id},
+                need_auth=False,
+            )
+        except OpenApiError:
+            return False
+        token = data.get("access_token")
+        if not token:
+            return False
+        self.auth.update({
+            "access_token": token,
+            "refresh_token": data.get("refresh_token") or refresh_token,
+            "access_token_expires_at": data.get("access_token_expires_at", 0),
+            "refresh_token_expires_at": data.get("refresh_token_expires_at",
+                                                  self.auth.get("refresh_token_expires_at", 0)),
+        })
+        self.save()
+        return True
+
+    def revoke(self):
+        try:
+            self._request("POST", "/api/v3/oauth_access_token/revoke_auth", json_body={})
+        except OpenApiError:
+            pass
+        self.auth = {"client_device_id": self.auth.get("client_device_id") or self._gen_device_id()}
+        self.save()
+
+    # ------------------------------------------------------------------ 账号
+    def user_info(self):
+        return self._request("GET", "/open/v1/user/info")
+
+    def vip_info(self):
+        return self._request("GET", "/open/v1/user/get_vip_info")
+
+    # ------------------------------------------------------- 分享（客态接口）
+    # 开放平台没有暴露分享详情接口，但分享的读取本身是免登录的，
+    # 这里直接走夸克网盘的客态接口（不携带任何登录态 / Cookie）。
+    def anon_share_token(self, pwd_id, passcode=""):
+        url = "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token"
+        body = {"pwd_id": pwd_id, "passcode": passcode or ""}
+        try:
+            resp = self.session.post(
+                url, params={"pr": "ucpro", "fr": "pc"}, json=body,
+                headers={"content-type": "application/json", "user-agent": ANON_UA},
+                timeout=TIMEOUT,
+            ).json()
+        except Exception as e:
+            raise OpenApiError(500, f"网络异常: {e}")
+        if resp.get("code") != 0:
+            raise OpenApiError(resp.get("code", -1), resp.get("message") or "分享不可用")
+        return resp["data"]["stoken"]
+
+    def anon_share_page(self, pwd_id, stoken, pdir_fid="0", page=1, size=50):
+        url = "https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail"
+        params = {
+            "pr": "ucpro", "fr": "pc", "pwd_id": pwd_id, "stoken": stoken,
+            "pdir_fid": str(pdir_fid or "0"), "force": "0",
+            "_page": page, "_size": size, "_fetch_banner": 0, "_fetch_share": 1,
+            "_fetch_total": 1, "_sort": "file_type:asc,updated_at:desc", "ver": 2,
+        }
+        try:
+            resp = self.session.get(
+                url, params=params, headers={"user-agent": ANON_UA}, timeout=TIMEOUT
+            ).json()
+        except Exception as e:
+            raise OpenApiError(500, f"网络异常: {e}")
+        if resp.get("code") != 0:
+            raise OpenApiError(resp.get("code", -1), resp.get("message") or "分享读取失败")
+        return resp
+
+    def share_saveas(self, pwd_id, stoken, fid_list=None, fid_token_list=None,
+                     to_pdir_fid=None, to_pdir_path=None, save_all=False):
+        body = {"pwd_id": pwd_id, "stoken": stoken}
+        if save_all:
+            body["save_all"] = True
+        else:
+            body["fid_list"] = fid_list or []
+            body["fid_token_list"] = fid_token_list or []
+        if to_pdir_fid:
+            body["to_pdir_fid"] = str(to_pdir_fid)
+        elif to_pdir_path:
+            body["to_pdir_path"] = to_pdir_path
+        return self._request("POST", "/open/v1/share/saveas", json_body=body)
+
+    def archive_unarchive(self, fid, to_pdir_fid):
+        return self._request("POST", "/open/v1/archive/unarchive", json_body={
+            "fid": fid, "to_pdir_fid": str(to_pdir_fid),
+        })
+
+    # ------------------------------------------------------------------ 文件
+    def list_dir(self, pdir_fid="0", page=1, size=50):
+        body = {
+            "parent_fid": str(pdir_fid or "0"),
+            "page": page,
+            "size": size,
+        }
+        return self._request("POST", "/open/v1/file/list", json_body=body)
+
+    def walk_dir(self, pdir_fid="0"):
+        """翻页取完整目录列表"""
+        items, page = [], 1
+        while True:
+            data = self.list_dir(pdir_fid, page=page)
+            batch = data.get("file_list") or data.get("list") or []
+            items += batch
+            if not batch or data.get("last_page") or len(batch) < 50:
+                break
+            page += 1
+        return items
+
+    def remember_dir(self, path, fid):
+        """登记路径 → fid 映射，避免重复逐级查找"""
+        if fid:
+            self._dir_cache["/" + str(path).strip("/")] = fid
+
+    def mkdir(self, dir_path, pdir_fid="0"):
+        body = {"dir_path": dir_path, "pdir_fid": str(pdir_fid or "0")}
+        return self._request("POST", "/open/v1/dir", json_body=body)
+
+    def resolve_path(self, path, create=False):
+        """网盘路径 → 目录 fid（逐级查找，可选自动创建）"""
+        path = "/" + (path or "").strip("/")
+        path = "/" + "/".join([p for p in path.split("/") if p])
+        if path in self._dir_cache:
+            return self._dir_cache[path]
+        cur_fid, cur_path = "0", ""
+        for seg in [p for p in path.split("/") if p]:
+            cur_path = f"{cur_path}/{seg}"
+            if cur_path in self._dir_cache:
+                cur_fid = self._dir_cache[cur_path]
+                continue
+            found = None
+            for item in self.walk_dir(cur_fid):
+                name = item.get("filename") or item.get("file_name") or ""
+                is_dir = str(item.get("file_type")) == "0" or item.get("dir") is True
+                if is_dir and name == seg:
+                    found = item.get("fid")
+                    break
+            if not found:
+                if not create:
+                    return None
+                found = self.mkdir(seg, cur_fid).get("fid")
+                if not found:
+                    return None
+            self._dir_cache[cur_path] = found
+            cur_fid = found
+        self._dir_cache[path] = cur_fid
+        return cur_fid
+
+    def rename(self, fid, file_name):
+        return self._request("POST", "/open/v1/file/rename",
+                             json_body={"fid": fid, "file_name": file_name})
+
+    def remove(self, fid_list):
+        return self._request("POST", "/open/v1/file/delete",
+                             json_body={"fid_list": fid_list, "action_type": 2})
+
+    def move(self, fid_list, to_pdir_fid):
+        return self._request("POST", "/open/v1/file/move", json_body={
+            "fid_list": fid_list,
+            "to_pdir_fid": str(to_pdir_fid),
+            "action_type": 1,
+        })
+
+    def copy(self, fid_list, to_pdir_fid):
+        return self._request("POST", "/open/v1/file/copy", json_body={
+            "fid_list": fid_list,
+            "to_pdir_fid": str(to_pdir_fid),
+        })
+
+    def download_urls(self, fids):
+        return self._request("POST", "/open/v1/file/multi_get_download_url",
+                             json_body={"fids": fids})
+
+    def file_info(self, fid):
+        return self._request("GET", "/open/v1/file/info",
+                             params={"fid": fid, "fetch_full_path": 1})
+
+    # ------------------------------------------------------------------ 任务
+    def task_query(self, task_id):
+        return self._request("POST", "/open/v1/task/query", json_body={"task_id": task_id})
+
+    def task_wait(self, task_id, timeout=900, interval=1.0):
+        start = time.time()
+        while time.time() - start < timeout:
+            data = self.task_query(task_id)
+            status = data.get("status")
+            if status == 2:
+                return data
+            if status == 3:
+                raise OpenApiError(-1, data.get("message") or "任务失败")
+            time.sleep(interval)
+        raise OpenApiError(-1, "任务超时")
+
+
+# ---------------------------------------------------------------------- CLI
+def _login_cli(auth_file):
+    cli = OpenApi(auth_file)
+    if cli.is_authorized:
+        try:
+            info = cli.user_info()
+            print(f"✅ 已有授权：{info.get('nickname')} (user_id={info.get('user_id')})")
+            if not input("要重新授权吗？[y/N] ").lower().startswith("y"):
+                return 0
+        except OpenApiError:
+            pass
+    page = cli.begin_auth()
+    print("\n请在浏览器中打开以下链接，用夸克账号完成授权：\n")
+    print(page.get("authorize_page_url"))
+    print("\n等待授权中……（Ctrl+C 取消）")
+    code = ""
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        try:
+            code = cli.poll_auth(page.get("page_code"))
+        except OpenApiError as e:
+            print(f"  轮询出错: {e}")
+        if code:
+            break
+        time.sleep(2)
+    if not code:
+        print("❌ 授权超时")
+        return 1
+    cli.exchange_auth_code(code)
+    info = cli.user_info()
+    print(f"✅ 授权成功：{info.get('nickname')}  令牌已保存到 {auth_file}")
+    return 0
+
+
+def _status_cli(auth_file):
+    cli = OpenApi(auth_file)
+    if not cli.is_authorized:
+        print("❌ 未授权")
+        return 1
+    info = cli.user_info()
+    vip = cli.vip_info()
+    print(f"昵称: {info.get('nickname')}")
+    print(f"user_id: {info.get('user_id')}")
+    print(f"会员: {vip.get('vip_type')}  容量: {vip.get('used')}/{vip.get('capacity')}")
+    print(f"token 剩余: {cli.expires_in()} 秒")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "login"
+    path = sys.argv[2] if len(sys.argv) > 2 else "open_auth.json"
+    if cmd == "login":
+        sys.exit(_login_cli(path))
+    elif cmd == "status":
+        sys.exit(_status_cli(path))
+    else:
+        print("用法: python quark_open.py [login|status] [auth_file]")

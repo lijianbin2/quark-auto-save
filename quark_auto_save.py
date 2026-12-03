@@ -34,6 +34,14 @@ CONFIG_DATA = {}
 NOTIFYS = []
 GH_PROXY = os.environ.get("GH_PROXY", "https://ghproxy.net/")
 
+# 夸克网盘官方 Skill / 开放平台接入（OAuth 授权，无需 Cookie）
+try:
+    from quark_open import OpenApi as QuarkOpenApi
+    from quark_open import OpenApiError as QuarkOpenError
+except Exception:  # 缺少模块时保持纯 Cookie 模式可用
+    QuarkOpenApi = None
+    QuarkOpenError = Exception
+
 
 # 发送通知消息
 def send_ql_notify(title, body):
@@ -1012,6 +1020,9 @@ class Quark:
         # 转存文件
         fid_list = [item["fid"] for item in need_save_list]
         fid_token_list = [item["share_fid_token"] for item in need_save_list]
+        # 官方授权接入：预存本批文件名，任务未回传 fid 时用于对齐
+        if isinstance(self, QuarkOpen):
+            self._pending_names = [item["file_name"] for item in need_save_list]
         if fid_list:
             err_msg = None
             save_as_top_fids = []
@@ -1081,6 +1092,255 @@ class Quark:
             "default": "",
         }
         return ico_maps.get(f.get("obj_category"), "")
+
+
+class QuarkOpen(Quark):
+    """夸克网盘官方 Skill（开放平台 OAuth）接入方式，替代 Cookie 登录。
+
+    - 授权：浏览器 OAuth 授权码 → access_token / refresh_token，过期自动续期
+    - 文件/转存/重命名/删除/移动：open-api-drive.quark.cn（带 x-pan-* 签名）
+    - 分享读取：夸克客态接口（免登录，无需 Cookie）
+    返回值刻意保持与 Cookie 版一致的结构，上层逻辑与插件无需改动。
+    """
+
+    def __init__(self, auth_file="open_auth.json", index=0):
+        # 兼容 Cookie 版接口约定（verify_account 会检查 __uid）
+        super().__init__("__uid=openapi; __kp=openapi", index)
+        if QuarkOpenApi is None:
+            raise RuntimeError("缺少 quark_open.py，无法使用官方授权接入")
+        self.auth_file = auth_file
+        self.api = QuarkOpenApi(auth_file)
+        self._pending_tasks = {}
+        self._pending_names = []
+
+    # ---------------------------------------------------------------- 基础
+    @staticmethod
+    def _ok(data=None, **extra):
+        ret = {
+            "status": 200,
+            "code": 0,
+            "message": "",
+            "data": {} if data is None else data,
+        }
+        ret.update(extra)
+        return ret
+
+    @staticmethod
+    def _fail(message, status=400, code=-1):
+        return {"status": status, "code": code, "message": str(message), "data": {}}
+
+    def init(self):
+        try:
+            info = self.api.user_info()
+        except QuarkOpenError as e:
+            print(f"❌ 官方授权校验失败: {e}")
+            return False
+        self.is_active = True
+        self.nickname = info.get("nickname") or "夸克用户"
+        return info
+
+    def get_account_info(self):
+        try:
+            return self.api.user_info()
+        except QuarkOpenError:
+            return False
+
+    # 开放平台没有签到接口，保持静默跳过
+    def get_growth_info(self):
+        return False
+
+    def get_growth_sign(self):
+        return False, "官方授权接入不支持签到"
+
+    # ---------------------------------------------------------------- 分享
+    def get_stoken(self, pwd_id, passcode=""):
+        try:
+            stoken = self.api.anon_share_token(pwd_id, passcode)
+        except QuarkOpenError as e:
+            status = 500 if "网络异常" in str(e.message) else 400
+            return self._fail(e.message, status)
+        return self._ok({"stoken": stoken})
+
+    def get_detail(self, pwd_id, stoken, pdir_fid, _fetch_share=0, fetch_share_full_path=0):
+        items, page = [], 1
+        while True:
+            try:
+                resp = self.api.anon_share_page(pwd_id, stoken, pdir_fid, page=page)
+            except QuarkOpenError as e:
+                return self._fail(e.message)
+            batch = (resp.get("data") or {}).get("list") or []
+            items += batch
+            total = (resp.get("metadata") or {}).get("_total") or 0
+            if not batch or (total and len(items) >= int(total)):
+                break
+            page += 1
+        resp.setdefault("data", {})["list"] = items
+        return resp
+
+    # ---------------------------------------------------------------- 文件
+    def get_fids(self, file_paths):
+        result = []
+        for path in file_paths:
+            try:
+                fid = self.api.resolve_path(path)
+            except QuarkOpenError as e:
+                print(f"获取目录ID失败: {e}")
+                fid = None
+            if fid:
+                result.append({"file_path": path, "fid": fid})
+        return result
+
+    @staticmethod
+    def _norm_item(item):
+        is_dir = str(item.get("file_type")) == "0" or item.get("dir") is True
+        return {
+            "fid": item.get("fid"),
+            "file_name": item.get("filename") or item.get("file_name") or "",
+            "dir": is_dir,
+            "size": item.get("size", 0),
+            "include_items": item.get("include_items", 0),
+            "created_at": item.get("created_at", 0),
+            "updated_at": item.get("updated_at", 0),
+            "obj_category": item.get("obj_category", ""),
+            "format_type": item.get("format_type", ""),
+        }
+
+    def ls_dir(self, pdir_fid, **kwargs):
+        try:
+            items = self.api.walk_dir(pdir_fid)
+        except QuarkOpenError as e:
+            return self._fail(e.message)
+        return self._ok(
+            {"list": [self._norm_item(i) for i in items]},
+            metadata={"_total": len(items)},
+        )
+
+    def mkdir(self, dir_path):
+        try:
+            data = self.api.mkdir(dir_path)
+        except QuarkOpenError as e:
+            return self._fail(e.message)
+        fid = data.get("fid")
+        self.api.remember_dir(dir_path, fid)
+        return self._ok({"fid": fid})
+
+    def save_file(self, fid_list, fid_token_list, to_pdir_fid, pwd_id, stoken):
+        try:
+            before = {i.get("fid") for i in self.api.walk_dir(to_pdir_fid)}
+        except QuarkOpenError:
+            before = None
+        try:
+            data = self.api.share_saveas(
+                pwd_id,
+                stoken,
+                fid_list=fid_list,
+                fid_token_list=fid_token_list,
+                to_pdir_fid=to_pdir_fid,
+            )
+        except QuarkOpenError as e:
+            return self._fail(e.message)
+        names = self._pending_names[: len(fid_list)] if self._pending_names else []
+        self._pending_names = self._pending_names[len(fid_list):] if self._pending_names else []
+        task_id = data.get("task_id") or ""
+        self._pending_tasks[task_id] = {
+            "to_pdir_fid": str(to_pdir_fid),
+            "before": before,
+            "names": names,
+        }
+        return self._ok({"task_id": task_id, "status": data.get("status")})
+
+    def query_task(self, task_id):
+        ctx = self._pending_tasks.pop(task_id, None)
+        if not task_id:
+            return self._ok({"status": 2, "save_as": {"save_as_top_fids": []}})
+        print("正在等待转存任务执行结果", end="", flush=True)
+        try:
+            data = self.api.task_wait(task_id)
+        except QuarkOpenError as e:
+            print()
+            return self._fail(e.message, 500)
+        save_as = dict(data.get("save_as") or {})
+        top_fids = save_as.get("save_as_top_fids") or []
+        if not top_fids and ctx:
+            top_fids = self._diff_saved(ctx)
+        save_as["save_as_top_fids"] = top_fids
+        print(" ✅")
+        return self._ok({"status": data.get("status"), "save_as": save_as})
+
+    def _diff_saved(self, ctx):
+        """任务未回传 save_as_top_fids 时，用目录快照差集 + 文件名对齐。"""
+        if ctx.get("before") is None:
+            return []
+        try:
+            after = self.api.walk_dir(ctx["to_pdir_fid"])
+        except QuarkOpenError:
+            return []
+        new_items = [i for i in after if i.get("fid") not in ctx["before"]]
+        names = ctx.get("names") or []
+        if names:
+            pool = {}
+            for item in new_items:
+                key = item.get("filename") or item.get("file_name")
+                pool.setdefault(key, []).append(item)
+            ordered = []
+            for name in names:
+                bucket = pool.get(name)
+                if bucket:
+                    ordered.append(bucket.pop(0).get("fid"))
+            if len(ordered) == len(names):
+                return ordered
+        return [i.get("fid") for i in new_items]
+
+    def rename(self, fid, file_name):
+        try:
+            self.api.rename(fid, file_name)
+        except QuarkOpenError as e:
+            return self._fail(e.message)
+        return self._ok()
+
+    def delete(self, filelist):
+        fids = [f if isinstance(f, str) else f.get("fid") for f in filelist]
+        if not fids:
+            return self._ok({"task_id": ""})
+        try:
+            data = self.api.remove(fids)
+        except QuarkOpenError as e:
+            return self._fail(e.message)
+        return self._ok({"task_id": data.get("task_id") or ""})
+
+    def move_files(self, fids, to_pdir_fid):
+        try:
+            data = self.api.move(fids, to_pdir_fid)
+        except QuarkOpenError as e:
+            return self._fail(e.message)
+        return self._ok(data)
+
+    def download(self, fids):
+        try:
+            data = self.api.download_urls(fids)
+        except QuarkOpenError as e:
+            return self._fail(e.message), ""
+        items = data if isinstance(data, list) else (data.get("list") or [])
+        return {"status": 200, "code": 0, "message": "", "data": items}, ""
+
+    # 开放平台没有回收站 / 解压接口，降级处理
+    def recycle_list(self, page=1, size=30):
+        return []
+
+    def recycle_remove(self, record_list):
+        if not record_list:
+            return self._ok()
+        return self._fail("开放平台不支持彻底删除回收站记录", status=400)
+
+    def unarchive(self, fid, to_pdir_fid):
+        return self._fail("开放平台暂未提供解压接口，auto_unarchive 插件不可用")
+
+
+def build_account(auth_file="open_auth.json", cookie="", index=0, mode="cookie"):
+    """按接入方式构造账号对象"""
+    if str(mode).lower() in ("openapi", "open", "skill"):
+        return QuarkOpen(auth_file, index)
+    return Quark(cookie, index)
 
 
 def verify_account(account):
@@ -1262,6 +1522,17 @@ def main():
             accounts = Quark(cookies[0])
             accounts.do_save_check("https://pan.quark.cn/s/1ed94d530d63", "/来自：分享")
             print()
+        elif os.environ.get("QAS_AUTH_MODE", "").lower() in (
+            "openapi",
+            "open",
+            "skill",
+        ):
+            print(f"===============转存测试===============")
+            auth_file = os.environ.get("QAS_OPEN_AUTH_FILE", "open_auth.json")
+            QuarkOpen(auth_file).do_save_check(
+                "https://pan.quark.cn/s/1ed94d530d63", "/来自：分享"
+            )
+            print()
         return
     # 从环境变量中获取 TASKLIST
     tasklist_from_env = []
@@ -1290,12 +1561,33 @@ def main():
         Config.breaking_change_update(CONFIG_DATA)
         cookie_val = CONFIG_DATA.get("cookie")
         cookie_form_file = True
-    # 获取cookie
-    cookies = Config.get_cookies(cookie_val)
-    if not cookies:
-        print("❌ cookie 未配置")
-        return
-    accounts = [Quark(cookie, index) for index, cookie in enumerate(cookies)]
+    # 接入方式：cookie（默认）或 openapi（夸克官方 Skill 授权）
+    auth_mode = (
+        os.environ.get("QAS_AUTH_MODE")
+        or CONFIG_DATA.get("auth_mode")
+        or "cookie"
+    ).lower()
+    open_auth_file = os.environ.get("QAS_OPEN_AUTH_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(config_path)) or ".", "open_auth.json"
+    )
+    if auth_mode in ("openapi", "open", "skill"):
+        print(f"⚙️ 接入方式: 夸克网盘官方授权（OAuth）")
+        print(f"🔑 令牌文件: {open_auth_file}")
+        accounts = [QuarkOpen(open_auth_file)]
+        if not accounts[0].api.is_authorized:
+            print(
+                "❌ 尚未完成夸克官方授权：请在管理页打开 /open_auth 完成授权，"
+                "或把 open_auth.json 放到配置目录后重试"
+            )
+            return
+        cookie_form_file = True
+    else:
+        # 获取cookie
+        cookies = Config.get_cookies(cookie_val)
+        if not cookies:
+            print("❌ cookie 未配置")
+            return
+        accounts = [Quark(cookie, index) for index, cookie in enumerate(cookies)]
     # 签到
     print(f"===============签到任务===============")
     if tasklist_from_env:
