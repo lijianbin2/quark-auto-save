@@ -855,8 +855,12 @@ class Quark:
         # 链接转换所需参数
         pwd_id, passcode, pdir_fid, _ = self.extract_url(task["shareurl"])
 
-        # 获取stoken，同时可验证资源是否失效
+        # 获取stoken，同时可验证资源是否失效；失败先重试一次（网络抖动常见），还失败再处理
         get_stoken = self.get_stoken(pwd_id, passcode)
+        if get_stoken.get("status") != 200:
+            print(f"⚠️《{task['taskname']}》获取分享令牌失败：{get_stoken.get('message')}，5秒后重试一次…")
+            time.sleep(5)
+            get_stoken = self.get_stoken(pwd_id, passcode)
         if get_stoken.get("status") == 200:
             stoken = get_stoken["data"]["stoken"]
         elif get_stoken.get("status") == 500:
@@ -1035,12 +1039,23 @@ class Quark:
                 save_file_return = self.save_file(
                     fid_list[:100], fid_token_list[:100], to_pdir_fid, pwd_id, stoken
                 )
+                if save_file_return["code"] != 0:
+                    # 转存失败先重试一次（很可能是瞬时网络/风控抖动），还失败才在下面报警
+                    print(f"⚠️ 转存失败：{save_file_return.get('message')}，5秒后重试一次…")
+                    time.sleep(5)
+                    save_file_return = self.save_file(
+                        fid_list[:100], fid_token_list[:100], to_pdir_fid, pwd_id, stoken
+                    )
                 fid_list = fid_list[100:]
                 fid_token_list = fid_token_list[100:]
                 if save_file_return["code"] == 0:
                     # 转存成功，查询转存结果
                     task_id = save_file_return["data"]["task_id"]
                     query_task_return = self.query_task(task_id)
+                    if query_task_return["code"] != 0:
+                        print(f"⚠️ 查询转存结果失败：{query_task_return.get('message')}，3秒后重试一次…")
+                        time.sleep(3)
+                        query_task_return = self.query_task(task_id)
                     if query_task_return["code"] == 0:
                         save_as_top_fids.extend(
                             query_task_return["data"]["save_as"]["save_as_top_fids"]
@@ -1370,14 +1385,25 @@ def verify_account(account):
     if "__uid" not in account.cookie:
         print(f"💡 不存在cookie必要参数，判断为仅签到")
         return False
-    else:
+    account_info = account.init()
+    if not account_info:
+        # 服务器到夸克偶发网络抖动/令牌刷新失败，一次失败不马上报警，先重试一次
+        print(f"⚠️ 第{account.index}个账号校验失败，5秒后重试一次…")
+        time.sleep(5)
+        if isinstance(account, QuarkOpen):
+            try:
+                account.api.refresh()
+            except Exception:
+                pass
         account_info = account.init()
-        if not account_info:
-            add_notify(f"👤 第{account.index}个账号登录失败，cookie无效❌")
-            return False
+    if not account_info:
+        if isinstance(account, QuarkOpen):
+            add_notify(f"👤 第{account.index}个账号授权校验失败（已重试1次仍失败），请打开 /open_auth 重新授权❌")
         else:
-            print(f"👤 账号昵称: {account_info['nickname']}✅")
-            return True
+            add_notify(f"👤 第{account.index}个账号登录失败（已重试1次仍失败），cookie无效❌")
+        return False
+    print(f"👤 账号昵称: {account_info['nickname']}✅")
+    return True
 
 
 def format_bytes(size_bytes: int) -> str:
