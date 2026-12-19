@@ -1,4 +1,10 @@
 .git
 .github
+.venv
+deploy
+local
+tests
+docs
 __pycache__
-/img
+*.pyc
+*.log
