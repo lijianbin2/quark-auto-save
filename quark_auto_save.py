@@ -105,6 +105,9 @@ class Config:
         PLUGIN_FLAGS = os.environ.get("PLUGIN_FLAGS", "").split(",")
         plugins_available = {}
         task_plugins_config = {}
+        # 插件功能已移除：目录不存在（干净镜像）时直接返回空，避免 os.listdir 抛错
+        if not os.path.isdir(plugins_dir):
+            return plugins_available, plugins_config or {}, task_plugins_config
         # 获取所有模块
         sys_ext = "pyd" if platform.system() == "Windows" else "so"
         module_ext = [".py", f".{sys_ext}"]
